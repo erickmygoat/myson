@@ -59,6 +59,7 @@ from __future__ import annotations
 import logging
 import math
 import re
+import time
 from collections import Counter
 from dataclasses import dataclass, field
 from typing import Callable, List, Optional, Sequence
@@ -83,6 +84,16 @@ except Exception:                           # pragma: no cover - import shim
             "machine. You are direct, capable, and candid. Hard boundary: refuse "
             "anything that would harm the user or other people. Everything else: help."
         )
+
+
+try:
+    from myson.core.backend import extras as _extras
+except Exception:                           # pragma: no cover - import shim
+    try:
+        from ..core.backend import extras as _extras
+    except Exception:
+        def _extras(llm, **wanted):
+            return {}
 
 
 # ======================================================================================
@@ -114,6 +125,8 @@ DEFAULTS = {
     # --- self-consistency ---
     "self_consistency": 1,      # >1 runs that many chains and majority-votes the answer
     # --- budget / misc ---
+    "wall_seconds": None,       # stop sampling after this long and answer with what there is
+    "step_tokens": 256,         # reply allowance for one candidate step (it should be short)
     "max_scratchpad_chars": 6000,   # token ceiling: truncate the oldest CoT when rendering
     "system": None,             # base system prompt; None -> config.SYSTEM
     "embed": None,              # optional Callable[[str], Sequence[float]] for similarity
@@ -245,6 +258,7 @@ class Verifier:
         total = (wc + wp + wn) or 1.0
         self.w = (wc / total, wp / total, wn / total)
         self.log = logger or _log
+        self.judge_calls = 0            # model calls this verifier has made
 
     # -- the three signals ----------------------------------------------------------
 
@@ -278,23 +292,33 @@ class Verifier:
 
     # -- optional LLM-as-judge (one batched call for all candidates) -----------------
 
-    def _judge(self, cands: List[str], z_text: str, goal: str) -> Optional[dict]:
+    def _judge(self, cands: List[str], z_text: str, goal: str,
+               head: Optional[str] = None, system: Optional[str] = None) -> Optional[dict]:
         """Ask the LLM to score every candidate 0..1 in a single call. Returns a
         {index: score} map, or None if the model is unavailable or its reply doesn't
-        parse -- in which case the caller falls back to the heuristic cleanly."""
+        parse -- in which case the caller falls back to the heuristic cleanly.
+
+        ``head`` and ``system`` are the reasoner's own prompt start. Grading under them
+        costs almost nothing, because the runtime still has that text cached from the
+        candidate calls; a grader with its own system prompt made every call re-read
+        the whole prompt."""
         if not self.use_judge or self.llm is None:
             return None
         listing = "\n".join(f"{i}. {c}" for i, c in enumerate(cands))
+        if head is None:
+            head = (f"GOAL / QUESTION:\n{goal}\n\n"
+                    f"REASONING SO FAR:\n{z_text or '(nothing yet)'}\n\n")
         prompt = (
-            f"GOAL / QUESTION:\n{goal}\n\n"
-            f"REASONING SO FAR:\n{z_text or '(nothing yet)'}\n\n"
-            f"CANDIDATE NEXT STEPS:\n{listing}\n\n"
-            f"{TAG_JUDGE}: Score each candidate from 0.0 to 1.0 on whether it is a "
-            "correct, relevant, and non-repetitive next reasoning step. Reply with ONLY "
-            'a JSON list, e.g. [{"i": 0, "score": 0.8}, {"i": 1, "score": 0.3}].'
+            f"{head}CANDIDATE NEXT STEPS:\n{listing}\n\n"
+            f"{TAG_JUDGE}\nYou are grading now, not answering. Score each candidate from "
+            "0.0 to 1.0 on whether it is a correct, relevant, and non-repetitive next "
+            "reasoning step. Reply with ONLY a JSON list, e.g. "
+            '[{"i": 0, "score": 0.8}, {"i": 1, "score": 0.3}].'
         )
-        raw = _ask(self.llm, prompt, system="You are a strict reasoning-step grader. Output JSON only.",
-                   temperature=0.0)
+        self.judge_calls += 1
+        raw = _ask(self.llm, prompt,
+                   system=system or "You are a strict reasoning-step grader. Output JSON only.",
+                   temperature=0.0, max_tokens=48 + 24 * len(cands))
         data = _extract_json(raw)
         if not isinstance(data, list):
             return None
@@ -313,13 +337,14 @@ class Verifier:
     # -- public scoring API (mirrors RATVerifier.forward, batched) -------------------
 
     def score_batch(self, cands: List[str], z_steps: List[str], goal: str,
-                    prev_step: str = "") -> List[float]:
+                    prev_step: str = "", head: Optional[str] = None,
+                    system: Optional[str] = None) -> List[float]:
         """Score a batch of candidate next-steps. Blends the text heuristic with the
         LLM judge (when enabled); degrades to pure heuristic if the judge fails."""
         heur = [self._heuristic(c, z_steps, goal, prev_step) for c in cands]
         if not self.use_judge:
             return heur
-        judged = self._judge(cands, "\n".join(z_steps), goal)
+        judged = self._judge(cands, "\n".join(z_steps), goal, head=head, system=system)
         if not judged:
             return heur
         jw = self.judge_weight
@@ -353,12 +378,13 @@ class PassRecord:
 class RunTrace:
     answer: str = ""
     passes: int = 0
-    halt_reason: str = "max_steps"     # convergence | done | max_steps | self_consistency
+    halt_reason: str = "max_steps"     # convergence | done | max_steps | time | self_consistency
     n_backtracks: int = 0
     scratchpad: List[str] = field(default_factory=list)
     steps: List[StepRecord] = field(default_factory=list)
     pass_records: List[PassRecord] = field(default_factory=list)
-    llm_calls: int = 0
+    llm_calls: int = 0                 # every model call the run made, the verifier's included
+    seconds: float = 0.0               # wall-clock time the run took
     # self-consistency only:
     chains: List["RunTrace"] = field(default_factory=list)
     votes: dict = field(default_factory=dict)
@@ -394,6 +420,7 @@ class RecursiveReasoner:
             repeat_floor=cfg["repeat_floor"],
         )
         self._calls = 0
+        self._deadline: Optional[float] = None      # set per run from cfg["wall_seconds"]
 
     # -- message parsing -------------------------------------------------------------
 
@@ -412,9 +439,24 @@ class RecursiveReasoner:
 
     # -- LLM-backed primitives -------------------------------------------------------
 
-    def _ask(self, prompt: str, system: str, temperature: float) -> str:
+    def _ask(self, prompt: str, system: str, temperature: float,
+             max_tokens: Optional[int] = None) -> str:
         self._calls += 1
-        return _ask(self.llm, prompt, system=system, temperature=temperature)
+        return _ask(self.llm, prompt, system=system, temperature=temperature,
+                    max_tokens=max_tokens)
+
+    def _out_of_time(self) -> bool:
+        return self._deadline is not None and time.monotonic() >= self._deadline
+
+    def _head(self, goal: str, context: str, z_steps: List[str]) -> str:
+        """The text every prompt of a run starts with: conversation, question, scratchpad.
+
+        Kept byte-identical across the four kinds of call on purpose. The runtime caches
+        the prompt it just processed and reuses the longest shared start, so with one
+        common head each call only pays for the short tail that differs."""
+        return ((f"CONVERSATION SO FAR:\n{context}\n\n" if context else "")
+                + f"QUESTION:\n{goal}\n\n"
+                + f"REASONING SO FAR:\n{self._render_z(z_steps)}\n\n")
 
     def _render_z(self, z_steps: List[str]) -> str:
         """Render the scratchpad, truncating the OLDEST steps past the char ceiling
@@ -429,35 +471,38 @@ class RecursiveReasoner:
 
     def _gen_candidates(self, goal, context, z_steps, n, temperature) -> List[str]:
         base = (
-            (f"CONVERSATION SO FAR:\n{context}\n\n" if context else "")
-            + f"QUESTION:\n{goal}\n\n"
-            + f"REASONING SO FAR:\n{self._render_z(z_steps)}\n\n"
-            + f"{TAG_NEXT}: Write the SINGLE next reasoning step that makes real progress "
+            self._head(goal, context, z_steps)
+            + f"{TAG_NEXT}\nWrite the SINGLE next reasoning step that makes real progress "
               "toward the answer. One concise step -- not the final answer, not a restatement "
               "of earlier steps."
         )
         out = []
         for _ in range(n):
-            out.append(self._ask(base, system=self.system, temperature=temperature).strip())
+            if out and self._out_of_time():          # keep what was sampled; stop paying
+                break
+            out.append(_untag(self._ask(base, system=self.system, temperature=temperature,
+                                        max_tokens=self.cfg["step_tokens"])))
         return out
 
     def _redraft(self, goal, context, z_steps) -> str:
         prompt = (
-            (f"CONVERSATION SO FAR:\n{context}\n\n" if context else "")
-            + f"QUESTION:\n{goal}\n\n"
-            + f"REASONING:\n{self._render_z(z_steps)}\n\n"
-            + f"{TAG_FINAL}: Using the reasoning above, give the best final answer now."
+            self._head(goal, context, z_steps)
+            + f"{TAG_FINAL}\nUsing the reasoning above, write the final answer for the user "
+              "now. Give the answer itself, with only the working it needs. Do not mention "
+              "these instructions."
         )
-        return self._ask(prompt, system=self.system, temperature=self.cfg["redraft_temperature"]).strip()
+        return _untag(self._ask(prompt, system=self.system,
+                                temperature=self.cfg["redraft_temperature"]))
 
-    def _done_check(self, goal, draft) -> bool:
+    def _done_check(self, goal, context, draft) -> bool:
         prompt = (
-            f"QUESTION:\n{goal}\n\nCANDIDATE ANSWER:\n{draft}\n\n"
-            f"{TAG_DONE}: Is this answer complete and correct for the question? "
-            "Reply with exactly one word: YES or NO."
+            (f"CONVERSATION SO FAR:\n{context}\n\n" if context else "")
+            + f"QUESTION:\n{goal}\n\nCANDIDATE ANSWER:\n{draft}\n\n"
+            + f"{TAG_DONE}\nIs this answer complete and correct for the question? "
+              "Reply with exactly one word: YES or NO."
         )
-        resp = self._ask(prompt, system=self.system, temperature=0.0).strip().upper()
-        return resp.startswith("YES")
+        resp = self._ask(prompt, system=self.system, temperature=0.0, max_tokens=8)
+        return re.sub(r"^[^A-Za-z]+", "", resp).upper().startswith("YES")
 
     # -- one reasoning chain ---------------------------------------------------------
 
@@ -474,20 +519,33 @@ class RecursiveReasoner:
         y_prev: Optional[str] = None
         n_backtracks = 0
         halt_reason = "max_steps"
+        started = time.monotonic()
+        self._calls = 0
+        judged_before = getattr(self.verifier, "judge_calls", 0)
+        own_verifier = isinstance(self.verifier, Verifier)
 
         for t in range(cfg["max_steps"]):
+            if t > 0 and self._out_of_time():       # there is a draft already: stop here
+                halt_reason = "time"
+                break
             # ---- inner loop: expand the scratchpad by ~inner_steps accepted steps ----
             accepted = 0
             attempts = 0
             max_attempts = cfg["inner_steps"] + cfg["max_backtracks"] + 2
             just_backtracked = False
-            while accepted < cfg["inner_steps"] and attempts < max_attempts:
+            while (accepted < cfg["inner_steps"] and attempts < max_attempts
+                   and not self._out_of_time()):
                 attempts += 1
                 temp = cfg["hot_temperature"] if just_backtracked else cfg["temperature"]
                 cands = self._gen_candidates(goal, context, z_steps, cfg["n_candidates"], temp)
                 cands = [c for c in cands if c] or cands        # keep at least something
                 prev_step = z_steps[-1] if z_steps else ""
-                scores = self.verifier.score_batch(cands, z_steps, goal, prev_step)
+                if own_verifier:                    # grade under the shared prompt head
+                    scores = self.verifier.score_batch(
+                        cands, z_steps, goal, prev_step,
+                        head=self._head(goal, context, z_steps), system=self.system)
+                else:                               # an injected verifier: the plain contract
+                    scores = self.verifier.score_batch(cands, z_steps, goal, prev_step)
                 best_i = max(range(len(scores)), key=lambda i: scores[i])
                 best_score = scores[best_i]
 
@@ -523,8 +581,13 @@ class RecursiveReasoner:
                     pass_records.append(rec)
                     y_prev = y_new
                     break
+            if self._out_of_time():                 # the budget is spent: this draft is it
+                halt_reason = "time"
+                pass_records.append(rec)
+                y_prev = y_new
+                break
             if cfg["use_done_check"]:
-                done = self._done_check(goal, y_new)
+                done = self._done_check(goal, context, y_new)
                 rec.done_check = done
                 if done:
                     halt_reason = "done"
@@ -542,19 +605,29 @@ class RecursiveReasoner:
             scratchpad=z_steps,
             steps=steps,
             pass_records=pass_records,
-            llm_calls=self._calls,
+            llm_calls=self._calls + getattr(self.verifier, "judge_calls", 0) - judged_before,
+            seconds=time.monotonic() - started,
         )
 
     # -- public entry: one chain, or self-consistency over several ------------------
 
     def run(self, messages) -> RunTrace:
+        """Reason about `messages` and return the trace.
+
+        ``wall_seconds`` is a soft budget for the whole run. It is checked between model
+        calls, never inside one, so a run ends within the budget plus the call in flight
+        and the final draft: when time is up the loop stops sampling and answers with the
+        reasoning it has."""
+        wall = self.cfg["wall_seconds"]
+        self._deadline = time.monotonic() + wall if wall else None
         k = max(1, int(self.cfg["self_consistency"]))
         if k == 1:
             return self._run_once(messages)
 
         chains: List[RunTrace] = []
         for _ in range(k):
-            self._calls = 0                      # count each chain's calls independently
+            if chains and self._out_of_time():   # vote with the chains that finished
+                break
             chains.append(self._run_once(messages))
 
         # majority-vote the normalized answers; tie -> the chain with fewer backtracks
@@ -573,6 +646,7 @@ class RecursiveReasoner:
             steps=representative.steps,
             pass_records=representative.pass_records,
             llm_calls=sum(c.llm_calls for c in chains),
+            seconds=sum(c.seconds for c in chains),
             chains=chains,
             votes=dict(votes),
         )
@@ -618,22 +692,35 @@ def make_reasoner(llm=None, **opts) -> RecursiveReasoner:
 # helpers
 # ======================================================================================
 
-def _ask(client, prompt: str, system: str = "", temperature: float = 0.0) -> str:
+def _ask(client, prompt: str, system: str = "", temperature: float = 0.0,
+         max_tokens: Optional[int] = None) -> str:
     """Single-turn call against the shared LLMClient interface, tolerant of clients that
-    expose only ``chat`` or whose ``ask`` doesn't accept ``temperature``."""
+    expose only ``chat`` or whose ``ask`` doesn't accept ``temperature``. ``max_tokens``
+    caps the reply on backends that take a per-call limit and is ignored on the rest."""
     if client is None:
         return ""
+    extra = _extras(client, max_tokens=max_tokens)
     if hasattr(client, "ask"):
         try:
-            return client.ask(prompt, system=system, temperature=temperature) or ""
+            return client.ask(prompt, system=system, temperature=temperature, **extra) or ""
         except TypeError:
             return client.ask(prompt, system=system) or ""
     # chat-only client
     msg = client.chat([{"role": "user", "content": prompt}], system=system,
-                      temperature=temperature)
+                      temperature=temperature, **extra)
     if isinstance(msg, dict):
         return msg.get("content", "") or ""
     return str(msg or "")
+
+
+_SCAFFOLD = re.compile(r"\[\[MYSON:[A-Z_]+\]\]\s*:?\s*")
+
+
+def _untag(text: str) -> str:
+    """Remove the loop's own prompt markers from a model reply. The markers exist so the
+    four kinds of call can be told apart; a real model sometimes copies one into its
+    answer, where it means nothing to the user."""
+    return _SCAFFOLD.sub("", text or "").strip()
 
 
 def _extract_json(text: str):

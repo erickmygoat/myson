@@ -22,12 +22,15 @@ package, starting the server, and running the (mocked) tests never pull gigabyte
 from __future__ import annotations
 
 import inspect
+import json
 import os
 import re
 import subprocess
 import threading
-from typing import Optional
+from typing import Callable, Optional
 
+from .dialect import (CALL_CLOSE, CALL_OPEN, make_neutralizer, parse_reply, special_tokens,
+                      visible_stream)
 from .llm import MindStoneMissing
 
 # Files that sit next to the weights in GGUF repos but are not the model itself.
@@ -166,25 +169,70 @@ def plan_gpu_layers(model_bytes: int, n_layers: int, kv_bytes_per_layer: int,
     return -1 if fit >= n_layers else max(0, fit)
 
 
-def _shape_messages(messages, system: Optional[str], fold_system: bool = False) -> list[dict]:
-    """Shape a conversation so any chat template accepts it.
+def _native_call(call: dict, clean: Callable[[str], str]) -> dict:
+    """A tool call in the shape the model's own template renders: arguments as a mapping."""
+    fn = call.get("function") or call
+    args = fn.get("arguments") or {}
+    if isinstance(args, str):
+        try:
+            args = json.loads(args)
+        except Exception:
+            args = {"_raw": args}
 
-    Tool results become user turns: the tool loop speaks a text protocol, and strict
-    templates reject role="tool". Back-to-back turns from one speaker are merged, because
-    Gemma-family templates require user and assistant to alternate. The system prompt stays
-    a real system message unless the template has no system role (fold_system), in which
-    case it is put at the front of the first user turn."""
+    def deep(v):
+        if isinstance(v, str):
+            return clean(v)
+        if isinstance(v, dict):
+            return {k: deep(x) for k, x in v.items()}
+        if isinstance(v, list):
+            return [deep(x) for x in v]
+        return v
+
+    return {"id": call.get("id"), "type": "function",
+            "function": {"name": fn.get("name") or "", "arguments": deep(args)}}
+
+
+def _shape_messages(messages, system: Optional[str], fold_system: bool = False,
+                    native_tools: bool = False,
+                    clean: Optional[Callable[[str], str]] = None) -> list[dict]:
+    """Shape a conversation so the model's chat template accepts it.
+
+    `clean` defuses special-token spellings in every piece of content (see dialect.py), so
+    text a tool fetched cannot pose as a turn boundary.
+
+    Tool turns go one of two ways. With native_tools the template speaks the model's own
+    tool dialect, so an assistant turn keeps its tool_calls and each result stays a role="tool"
+    message. Without it the tool loop is speaking its text protocol, and strict templates
+    reject role="tool", so a result becomes a labelled user turn.
+
+    Back-to-back turns from one speaker are merged, because Gemma-family templates require
+    user and assistant to alternate. The system prompt stays a real system message unless the
+    template has no system role (fold_system), in which case it is put at the front of the
+    first user turn."""
+    clean = clean or (lambda text: text)
     out: list[dict] = []
-    sys_parts = [system] if system else []
+    sys_parts = [clean(system)] if system else []
     for m in messages:
-        role, content = m.get("role") or "user", m.get("content") or ""
+        role, content = m.get("role") or "user", clean(m.get("content") or "")
         if role == "system":                 # the brain passes it separately; tolerate strays
             sys_parts.append(content)
             continue
+        if native_tools and role == "assistant" and m.get("tool_calls"):
+            # Text the model wrote around its call is dropped: the template would close the
+            # turn after it, and the model has to stay in its turn to read the results.
+            out.append({"role": "assistant", "content": "",
+                        "tool_calls": [_native_call(c, clean) for c in m["tool_calls"]]})
+            continue
         if role == "tool":
-            role, content = "user", f"[tool result: {m.get('name') or 'tool'}]\n{content}"
-        if out and out[-1]["role"] == role:
-            out[-1]["content"] = f"{out[-1]['content']}\n\n{content}"
+            name = m.get("name") or "tool"
+            if native_tools and out and (out[-1]["role"] == "tool" or out[-1].get("tool_calls")):
+                out.append({"role": "tool", "name": name, "content": content,
+                            "tool_call_id": m.get("tool_call_id")})
+                continue
+            role, content = "user", f"[tool result: {name}]\n{content}"
+        last = out[-1] if out else None
+        if last and last["role"] == role and role != "tool" and not last.get("tool_calls"):
+            last["content"] = f"{last['content']}\n\n{content}"
         else:
             out.append({"role": role, "content": content})
     sys_text = "\n\n".join(p for p in sys_parts if p)
@@ -212,7 +260,7 @@ class GGUFLLM:
                  quant: Optional[str] = None, max_new_tokens: int = 512):
         from ..config import (NUM_CTX, GGUF_QUANT, GGUF_MODEL_DIR, GGUF_N_GPU_LAYERS,
                                GGUF_N_CPU_MOE, GGUF_VRAM_RESERVE_MB, GGUF_FLASH_ATTN,
-                               GGUF_TOP_P, GGUF_TOP_K)
+                               GGUF_TOP_P, GGUF_TOP_K, GGUF_THINK_TOKENS)
         self.model_id = model
         self.model_dir = GGUF_MODEL_DIR      # where repo-id weights are kept (see _from_hub)
         self.num_ctx = NUM_CTX if n_ctx is None else n_ctx          # read by the brain's reducer
@@ -227,6 +275,11 @@ class GGUFLLM:
         self.placement = "not loaded yet"    # human-readable: where the weights ended up
         self._llm = None
         self._fold_system = False            # set once a template refuses the system role
+        # What the loaded model's template can do; filled in by _learn_dialect() on load.
+        self._native_tools = False           # it declares tools and tool results itself
+        self._think_handler = None           # the runtime's chat handler, when it can think
+        self.think_tokens = GGUF_THINK_TOKENS
+        self._clean = make_neutralizer()     # defuses special-token spellings in content
         self._lock = threading.Lock()        # guards the one-time load
         # A llama.cpp context cannot run two generations at once, and the server calls us from
         # a thread pool. A plain Lock (not RLock): a stream may be finalised on another thread.
@@ -343,16 +396,74 @@ class GGUFLLM:
                 self._llm = Llama(**kwargs)
             except Exception as e:
                 raise GGUFModelMissing(f"could not load GGUF '{path}' ({self.placement}): {e}")
+            self._learn_dialect()
+
+    def _learn_dialect(self) -> None:
+        """Read from the loaded model what its chat template can do, and which token spellings
+        have to be defused in message content. Anything unreadable keeps the safe default."""
+        llm = self._llm
+        template = (getattr(llm, "metadata", None) or {}).get("tokenizer.chat_template") or ""
+        self._native_tools = CALL_OPEN in template
+        if "enable_thinking" in template:
+            # create_chat_completion() cannot pass a template variable, so thinking calls the
+            # runtime's chat handler directly, chosen exactly the way that method chooses it.
+            try:
+                from llama_cpp import llama_chat_format
+                self._think_handler = (llm.chat_handler or llm._chat_handlers.get(llm.chat_format)
+                                       or llama_chat_format.get_chat_completion_handler(llm.chat_format))
+            except Exception:
+                self._think_handler = None
+        try:
+            import llama_cpp
+            vocab = llama_cpp.llama_model_get_vocab(llm.model)
+            marked = llama_cpp.LLAMA_TOKEN_ATTR_CONTROL | llama_cpp.LLAMA_TOKEN_ATTR_USER_DEFINED
+            control, user = [], []
+            for i in range(llama_cpp.llama_vocab_n_tokens(vocab)):
+                attr = llama_cpp.llama_vocab_get_attr(vocab, i)
+                if attr & marked:
+                    text = llama_cpp.llama_vocab_get_text(vocab, i).decode("utf-8", "replace")
+                    (control if attr & llama_cpp.LLAMA_TOKEN_ATTR_CONTROL else user).append(text)
+            found = special_tokens(control, user)
+            if found:
+                self._clean = make_neutralizer(found)
+        except Exception:
+            pass
+
+    @property
+    def native_tools(self) -> bool:
+        """True when the model's own template declares tools and carries tool results, so the
+        tool loop can use the model's dialect instead of a text protocol. Loads the model."""
+        self._ensure_loaded()
+        return self._native_tools
+
+    @property
+    def can_think(self) -> bool:
+        """True when the model has a reasoning mode this backend can switch on. Loads the model."""
+        self._ensure_loaded()
+        return self._think_handler is not None
 
     # -- chat ------------------------------------------------------------------------
 
-    def _complete(self, messages, system, temperature: float, stream: bool):
-        """One create_chat_completion call. Caller holds _gen_lock."""
+    def _complete(self, messages, system, temperature: float, stream: bool,
+                  tools: list | None = None, max_tokens: Optional[int] = None,
+                  think: bool = False):
+        """One chat completion. Caller holds _gen_lock."""
+        limit = max_tokens or self.max_new_tokens
+        if think:
+            limit += self.think_tokens       # the reasoning is spent from the same allowance
+
         def call(fold: bool):
-            return self._llm.create_chat_completion(
-                messages=_shape_messages(messages, system, fold),
-                max_tokens=self.max_new_tokens, temperature=temperature,
-                top_p=self.top_p, top_k=self.top_k, stream=stream)
+            kw = dict(messages=_shape_messages(messages, system, fold, native_tools=bool(tools),
+                                               clean=self._clean),
+                      max_tokens=limit, temperature=temperature,
+                      top_p=self.top_p, top_k=self.top_k, stream=stream)
+            if tools:
+                # Stop on the call's own terminator: one call per reply, and the model never
+                # gets to invent the tool's answer.
+                kw.update(tools=tools, stop=[CALL_CLOSE])
+            if think:
+                return self._think_handler(llama=self._llm, enable_thinking=True, **kw)
+            return self._llm.create_chat_completion(**kw)
         try:
             return call(self._fold_system)
         except Exception as e:
@@ -365,31 +476,61 @@ class GGUFLLM:
 
     def chat(self, messages: list[dict], system: Optional[str] = None,
              tools: list | None = None, temperature: float = 0.7,
-             model: str | None = None) -> dict:
-        # `model` is accepted for interface parity but ignored — this backend serves the one
-        # loaded model (an 8 GB box can't hold two). Set MYSON_MODEL to switch it. `tools` is
-        # ignored too: the tool loop falls back to its text protocol, which works on any model.
+             model: str | None = None, max_tokens: Optional[int] = None,
+             think: bool = False) -> dict:
+        """One reply, as an assistant message.
+
+        `tools` are declared to the model in its own dialect when its template has one; a
+        tool request then comes back as `tool_calls`, never as raw markup. `think` switches on
+        the model's reasoning mode: the reasoning is returned as `thinking` and kept out of
+        `content`. `cut_off` is set when the reply hit the token limit. `model` is accepted for
+        interface parity and ignored: this backend serves the one model it loaded."""
         self._ensure_loaded()
+        native = tools if (tools and self._native_tools) else None
+        think = bool(think and self._think_handler)
         with self._gen_lock:
             try:
-                out = self._complete(messages, system, temperature, stream=False)
+                out = self._complete(messages, system, temperature, stream=False, tools=native,
+                                     max_tokens=max_tokens, think=think)
             except Exception as e:
                 raise GGUFModelMissing(_describe_failure(e, self.num_ctx))
-        return {"role": "assistant",
-                "content": (out["choices"][0]["message"].get("content") or "").strip()}
+        choice = out["choices"][0]
+        finish = choice.get("finish_reason")
+        after_tool = bool(messages) and messages[-1].get("role") == "tool"
+        reply = parse_reply(choice["message"].get("content") or "",
+                            closed_by_stop=bool(native) and finish == "stop",
+                            starts_in_thought=think and bool(native) and after_tool)
+        msg = {"role": "assistant", "content": reply.text}
+        if reply.calls:
+            msg["tool_calls"] = reply.calls
+        if reply.thinking:
+            msg["thinking"] = reply.thinking
+        if reply.cut_off or finish == "length":
+            msg["cut_off"] = True
+        if reply.open_call:
+            msg["unfinished_call"] = True
+        return msg
 
     def ask(self, prompt: str, system: Optional[str] = None, **kw) -> str:
         return self.chat([{"role": "user", "content": prompt}], system=system, **kw)["content"]
 
     def chat_stream(self, messages: list[dict], system: Optional[str] = None,
-                    temperature: float = 0.7, model: str | None = None):
+                    temperature: float = 0.7, model: str | None = None,
+                    max_tokens: Optional[int] = None, think: bool = False):
+        """Yield the reply's visible text in pieces; any reasoning is left out."""
         self._ensure_loaded()
+        think = bool(think and self._think_handler)
+
+        def pieces():
+            for chunk in self._complete(messages, system, temperature, stream=True,
+                                        max_tokens=max_tokens, think=think):
+                piece = chunk["choices"][0]["delta"].get("content") or ""
+                if piece:
+                    yield piece
+
         with self._gen_lock:                 # held until the stream is exhausted or closed
             try:
-                for chunk in self._complete(messages, system, temperature, stream=True):
-                    piece = chunk["choices"][0]["delta"].get("content") or ""
-                    if piece:
-                        yield piece
+                yield from visible_stream(pieces())
             except Exception as e:           # GeneratorExit is not an Exception: it passes through
                 raise GGUFModelMissing(_describe_failure(e, self.num_ctx))
 

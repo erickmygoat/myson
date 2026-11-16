@@ -22,7 +22,8 @@ from pydantic import BaseModel
 from .core.llm import MindStoneMissing
 from .brain import Brain
 from .reasoning.recursive import reason_trace
-from .config import MODEL, MODELS, MEMORY_DIR
+from .config import (MODEL, MODELS, MEMORY_DIR, RECURSION_MAX_STEPS,
+                     RECURSION_WALL_SECONDS)
 
 app = FastAPI(title="myson", version="0.2")
 _brain: Optional[Brain] = None
@@ -75,7 +76,8 @@ class ChatRequest(BaseModel):
     force: Optional[str] = None   # myson extension: "chat" | "tools" | "recursion"
 
 
-def _completion_envelope(content: str, model: str, extra: dict | None = None) -> dict:
+def _completion_envelope(content: str, model: str, extra: dict | None = None,
+                         finish: str = "stop") -> dict:
     env = {
         "id": f"chatcmpl-{uuid.uuid4().hex[:24]}",
         "object": "chat.completion",
@@ -83,12 +85,26 @@ def _completion_envelope(content: str, model: str, extra: dict | None = None) ->
         "model": model,
         "choices": [{"index": 0,
                      "message": {"role": "assistant", "content": content},
-                     "finish_reason": "stop"}],
+                     "finish_reason": finish}],
         "usage": {"prompt_tokens": 0, "completion_tokens": 0, "total_tokens": 0},
     }
     if extra:
         env["myson"] = extra          # non-standard; standard clients ignore it
     return env
+
+
+def _what_ran(res) -> dict:
+    """The non-standard `myson` block of a reply: which path answered and what it did."""
+    extra = {"mode": res.mode, "model": res.model, "route_reason": res.route_reason,
+             "recalled": len(res.recalled)}
+    t = res.trace
+    if res.mode == "tools" and t is not None:
+        extra.update(tools_run=[c["tool"] for c in t.calls], tool_steps=t.steps,
+                     halt_reason=t.halt_reason)
+    elif res.mode == "recursion" and t is not None:
+        extra.update(passes=t.passes, halt_reason=t.halt_reason, backtracks=t.n_backtracks,
+                     model_calls=t.llm_calls, seconds=round(t.seconds, 1))
+    return extra
 
 
 def _sse_chunk(delta: str, model: str, cid: str, finish: str | None = None) -> str:
@@ -134,9 +150,8 @@ def chat_completions(req: ChatRequest):
 
     try:
         res = brain.respond(messages, temperature=req.temperature, force=req.force)
-        extra = {"mode": res.mode, "model": res.model, "route_reason": res.route_reason,
-                 "recalled": len(res.recalled)}
-        return _completion_envelope(res.answer, req.model or res.model or MODEL, extra)
+        return _completion_envelope(res.answer, req.model or res.model or MODEL, _what_ran(res),
+                                    finish="length" if res.cut_off else "stop")
     except MindStoneMissing as e:
         return _completion_envelope(f"[no mind stone] {e}", req.model or MODEL)
 
@@ -169,6 +184,7 @@ def _trace_to_dict(t) -> dict:
         "halt_reason": t.halt_reason,
         "n_backtracks": t.n_backtracks,
         "llm_calls": t.llm_calls,
+        "seconds": round(t.seconds, 1),
         "scratchpad": list(t.scratchpad),
         "steps": [{"pass_idx": s.pass_idx, "kind": s.kind, "best_score": s.best_score,
                    "scores": list(s.scores), "chosen": s.chosen} for s in t.steps],
@@ -182,9 +198,9 @@ def think(req: ThinkRequest):
     backtracks, halt reason) so the UI scratchpad can show myson thinking."""
     brain = get_brain()
     messages = [{"role": m.role, "content": m.content} for m in req.messages]
-    opts = {}
-    if req.max_steps:
-        opts["max_steps"] = req.max_steps
+    # Same caps as the chat path: an explicit max_steps may raise the pass count, never the time.
+    opts = {"max_steps": req.max_steps or RECURSION_MAX_STEPS,
+            "wall_seconds": RECURSION_WALL_SECONDS}
     try:
         t = reason_trace(messages, llm=brain.llm, embed=brain.embed_fn,
                          system=None, **opts)

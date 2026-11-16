@@ -22,6 +22,8 @@ from __future__ import annotations
 import inspect
 import json
 import re
+import time
+from dataclasses import dataclass, field
 from typing import Any, Callable
 
 # --- config, resilient to standalone import in tests ---------------------------
@@ -45,7 +47,24 @@ except Exception:  # pragma: no cover - import shim
     except Exception:
         import sandbox, mathtool, web  # type: ignore
 
+try:
+    from myson.core.backend import extras as _extras
+except Exception:  # pragma: no cover - import shim
+    def _extras(llm, **wanted):
+        return {}
+
 MAX_TOOL_RESULT_CHARS = 6000
+TOOL_TURN_TOKENS = 2048        # reply allowance for a turn that may carry a program
+
+# Said in every tool turn, whichever protocol carries the calls. The model benchmarks showed
+# every model size getting exact arithmetic and byte-level work wrong when it did them in its
+# head, so the instruction is to run the computation, not to imagine its output.
+_TOOL_POLICY = (
+    "\n\nYou can run tools. When a request needs exact arithmetic, a computation, data "
+    "processing, or a fact you can look up, call a tool and use its real result; never "
+    "guess or invent a tool's output. In python, print what you need to see. When you have "
+    "what you need, answer the user directly and plainly."
+)
 
 
 class Tool:
@@ -224,9 +243,19 @@ def _extract_calls(msg: dict, tools: dict[str, Tool]):
     return calls
 
 
-def run_with_tools(messages: list[dict], llm, tools=None, system: str = _SYSTEM,
-                   max_steps: int = 6, temperature: float = 0.2) -> str:
-    """Run the function-calling loop and return the model's final text answer.
+@dataclass
+class ToolRun:
+    """What the tool loop did: the answer, and the evidence that tools really ran."""
+    answer: str = ""
+    calls: list = field(default_factory=list)      # [{"tool", "args", "result"}] in order
+    steps: int = 0                                 # model turns taken
+    halt_reason: str = "answer"                    # answer | max_steps | time
+
+
+def run_tools(messages: list[dict], llm, tools=None, system: str = _SYSTEM,
+              max_steps: int = 6, temperature: float = 0.2,
+              deadline: float | None = None) -> ToolRun:
+    """Run the function-calling loop and return a :class:`ToolRun`.
 
     Parameters
     ----------
@@ -234,23 +263,45 @@ def run_with_tools(messages: list[dict], llm, tools=None, system: str = _SYSTEM,
     llm      : an object with ``.chat(messages, system=, tools=, temperature=)``
                returning an assistant message (dict or str) — i.e. ``core.llm.LLMClient``.
     tools    : a ``{name: Tool}`` dict, a list of ``Tool``, or None for the defaults.
+    deadline : a ``time.monotonic()`` instant after which no further tool is started; the
+               model is asked for its best answer with what it has.
+
+    A client that declares tools in the model's own dialect (``llm.native_tools``) gets the
+    tool list through ``tools=`` alone; any other client is also told the JSON text protocol
+    in the system prompt.
     """
     tools = _normalize_tools(tools)
     specs = [t.spec() for t in tools.values()]
-    full_system = (system or "") + _tool_protocol_prompt(tools)
+    native = bool(getattr(llm, "native_tools", False))
+    full_system = (system or "") + _TOOL_POLICY + ("" if native else _tool_protocol_prompt(tools))
+    # A tool call can carry a whole program, so tool turns get a longer reply allowance.
+    extra = _extras(llm, max_tokens=TOOL_TURN_TOKENS)
     convo = [dict(m) for m in messages]
+    run = ToolRun()
 
     for _step in range(max_steps):
+        if deadline is not None and time.monotonic() >= deadline:
+            run.halt_reason = "time"
+            break
         try:
-            raw = llm.chat(convo, system=full_system, tools=specs, temperature=temperature)
+            raw = llm.chat(convo, system=full_system, tools=specs, temperature=temperature, **extra)
         except TypeError:
             # a client whose chat() doesn't accept a tools= kwarg
             raw = llm.chat(convo, system=full_system, temperature=temperature)
+        run.steps += 1
         msg = _as_message(raw)
         calls = _extract_calls(msg, tools)
 
         if not calls:
-            return (msg.get("content") or "").strip()
+            if msg.get("unfinished_call"):
+                # The reply hit the token limit in the middle of a tool call. Returning the
+                # fragment as an answer would be a silent failure; say what happened instead.
+                convo.append({"role": "user", "content":
+                              "[your tool call was cut off by the length limit and did not run. "
+                              "Send a shorter one.]"})
+                continue
+            run.answer = (msg.get("content") or "").strip()
+            return run
 
         # Record the assistant's tool request, then run each call.
         convo.append({"role": "assistant",
@@ -262,17 +313,31 @@ def run_with_tools(messages: list[dict], llm, tools=None, system: str = _SYSTEM,
                           f"Available: {', '.join(tools)}")
             else:
                 result = tools[name].call(args)
+            run.calls.append({"tool": name, "args": args, "result": result})
             tool_msg = {"role": "tool", "name": name, "content": result}
             if call_id:
                 tool_msg["tool_call_id"] = call_id
             convo.append(tool_msg)
+    else:
+        run.halt_reason = "max_steps"
 
-    # Step budget exhausted: ask once more, without tools, for a final answer.
+    # Out of steps or time: ask once more, without tools, for a final answer.
+    why = "step budget exhausted" if run.halt_reason == "max_steps" else "time budget exhausted"
     try:
         final = llm.chat(convo + [{"role": "user",
                                    "content": "Give your best final answer now, in plain text."}],
                          system=system, temperature=temperature)
+        run.steps += 1
     except Exception:
-        return "[tool loop ended without a final answer: step budget exhausted]"
-    return (_as_message(final).get("content") or
-            "[tool loop ended without a final answer: step budget exhausted]").strip()
+        final = None
+    run.answer = ((_as_message(final).get("content") or "").strip() if final is not None else "") \
+        or f"[tool loop ended without a final answer: {why}]"
+    return run
+
+
+def run_with_tools(messages: list[dict], llm, tools=None, system: str = _SYSTEM,
+                   max_steps: int = 6, temperature: float = 0.2,
+                   deadline: float | None = None) -> str:
+    """Run the function-calling loop and return only the model's final text answer."""
+    return run_tools(messages, llm, tools=tools, system=system, max_steps=max_steps,
+                     temperature=temperature, deadline=deadline).answer

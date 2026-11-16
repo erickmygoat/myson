@@ -15,9 +15,26 @@ downstream changes when you swap the mind stone (or your own weights) in.
 """
 from __future__ import annotations
 
+import inspect
+
 from .. import config
 
 BACKENDS = ("gguf", "local", "ollama")
+
+
+def extras(llm, **wanted) -> dict:
+    """The optional keyword arguments this client's chat() really takes, out of `wanted`.
+
+    Backends differ in what they offer beyond the shared interface (a per-call token limit,
+    the model's reasoning mode, a deadline). Callers ask for what they would like and pass on
+    only what the client names in its signature, so a backend or a test double without the
+    feature keeps working. Values of None are dropped."""
+    fn = getattr(llm, "chat", None) or getattr(llm, "ask", None)
+    try:
+        params = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return {}
+    return {k: v for k, v in wanted.items() if v is not None and k in params}
 
 
 def make_llm(backend: str | None = None, model: str | None = None):

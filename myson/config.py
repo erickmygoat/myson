@@ -19,8 +19,8 @@ OLLAMA_URL = os.environ.get("OLLAMA_URL", "http://localhost:11434")
 # HOME MODEL = Gemma 4 26B-A4B, the QAT ("quantization-aware trained") 4-bit GGUF: a
 # mixture-of-experts model, 25.2B parameters of which about 3.8B are active per token.
 # Chosen 2026-10-18 as the generalist pick — see bench/MODEL_REVIEW.md for the evidence and
-# its limits. NOT yet loaded on the 4070: the file is 14.2 GB, so it is split between the GPU
-# and RAM (see the placement knobs below) and its real speed here is still unmeasured.
+# its limits. The file is 14.2 GB, so on the 4070 it is split between the GPU and RAM (see the
+# placement knobs below): 11-12 of its 30 layers on the GPU, 21-25 tokens per second measured.
 # For BACKEND=gguf the value is a HuggingFace GGUF repo id (resolved with GGUF_QUANT to one
 # .gguf file), a path to a .gguf file, or a directory holding one.
 #   For BACKEND=local:  a HF repo id OR a local dir of your own weights (fine-tuned/merged).
@@ -90,11 +90,16 @@ GGUF_FLASH_ATTN = os.environ.get("MYSON_GGUF_FLASH_ATTN", "1") not in ("0", "fal
 # the router/judge/verifier, higher for chat — so only top_p/top_k are fixed here).
 GGUF_TOP_P = float(os.environ.get("MYSON_GGUF_TOP_P", "0.95"))
 GGUF_TOP_K = int(os.environ.get("MYSON_GGUF_TOP_K", "64"))
+# Extra tokens a reply may spend on the model's own reasoning mode when a call switches it on.
+# The reasoning is generated before the answer and comes out of the same allowance.
+GGUF_THINK_TOKENS = int(os.environ.get("MYSON_GGUF_THINK_TOKENS", "1536"))
 
 # Local-backend loading knobs.
 LOCAL_LOAD_4BIT = os.environ.get("MYSON_LOAD_4BIT", "1") not in ("0", "false", "False")
 LOCAL_DEVICE = os.environ.get("MYSON_DEVICE") or None    # None -> cuda if available else cpu
-MAX_NEW_TOKENS = int(os.environ.get("MYSON_MAX_NEW_TOKENS", "512"))
+# Longest reply, in tokens. A reply that hits this is reported as cut off, not passed off as
+# finished. At ~22 tokens a second on the 4070, 1024 tokens is about 45 seconds of writing.
+MAX_NEW_TOKENS = int(os.environ.get("MYSON_MAX_NEW_TOKENS", "1024"))
 
 # Embedding model. ollama: a small embed model tag. local: None -> the chat model's own hidden
 # states. gguf: none — memory and the verifier use their built-in text-cosine fallback.
@@ -130,6 +135,10 @@ PERSONAS = {
 # Keep the interactive default low so a hard question can't hang the UI; the router can
 # raise it per-request.
 RECURSION_MAX_STEPS = int(os.environ.get("MYSON_RECURSION_MAX_STEPS", "6"))
+# Wall-clock budgets for the two slow paths. They are checked between model calls, so a run
+# ends within the budget plus the call in flight and the final answer: when time is up the
+# loop stops and answers with what it has. One recursion pass is about a dozen model calls.
 RECURSION_WALL_SECONDS = float(os.environ.get("MYSON_RECURSION_WALL_SECONDS", "90"))
+TOOLS_WALL_SECONDS = float(os.environ.get("MYSON_TOOLS_WALL_SECONDS", "120"))
 MEMORY_DIR = os.environ.get("MYSON_MEMORY_DIR", ".myson_mem")
 MEMORY_RECALL_K = int(os.environ.get("MYSON_MEMORY_RECALL_K", "5"))
