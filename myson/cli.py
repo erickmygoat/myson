@@ -69,7 +69,7 @@ def _engine():
         review_dir=os.path.join(base, "review_queue"),
         snapshot_dir=os.path.join(base, "snapshots"),
         llm=make_llm(),          # queue commands don't call it; consolidate/adapt do
-    )
+    )                            # (the grader is the same model unless MYSON_GRADER_MODEL)
 
 
 def run_seal(args) -> int:
@@ -87,8 +87,11 @@ def run_seal(args) -> int:
         it = eng.review(args.id)
         if not it:
             print("not found."); return 1
+        from .learning.seal_safe import review_text
         print(f"id:     {it['id']}\nkind:   {it.get('kind')}\nstatus: {it.get('status')}\n"
-              f"goal:   {it.get('goal','')}\n--- diff ---\n{it.get('diff') or '(none)'}")
+              f"goal:   {it.get('goal','')}  (the proposer's own description)\n"
+              f"--- exactly what applying it changes ---\n{review_text(it) or '(nothing)'}\n"
+              f"--- diff ---\n{it.get('diff') or '(none)'}")
         return 0
     if cmd == "approve":
         print(eng.approve_review(args.id, approver="cli-user").get("status", "?"))

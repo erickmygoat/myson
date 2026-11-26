@@ -125,6 +125,36 @@ _APPLICABLE_KINDS = {"persona", "prompt", "rules_gated", "data"}
 _NEVER_AUTO_APPLY_KINDS = {"code", "lora", "skill"}
 
 
+_REVIEW_ID = re.compile(r"[0-9a-f]{6,32}")
+_TEXT_KINDS = ("persona", "prompt")          # applied edits of these kinds reach the persona
+
+
+def gated_text(payload) -> str:
+    """The text an approved persona/prompt edit adds to the persona, whatever key the
+    proposal used. The review screens show exactly this before anyone approves."""
+    if isinstance(payload, str):
+        return payload
+    if isinstance(payload, dict):
+        for key in ("text", "append", "persona", "prompt", "rule", "rules", "content"):
+            v = payload.get(key)
+            if isinstance(v, str) and v.strip():
+                return v
+            if isinstance(v, list):
+                return "; ".join(str(x) for x in v if str(x).strip())
+    return ""
+
+
+def review_text(item: dict) -> str:
+    """What a reviewer must see before approving `item`: the exact text for persona and
+    prompt edits, the full payload for anything else."""
+    if item.get("kind") in _TEXT_KINDS:
+        return " ".join(gated_text(item.get("payload")).split())
+    try:
+        return json.dumps(item.get("payload"), ensure_ascii=False, indent=1)
+    except Exception:
+        return str(item.get("payload"))
+
+
 class ReviewQueue:
     """A persistent, inspectable queue of edits that require human approval.
 
@@ -138,6 +168,11 @@ class ReviewQueue:
         os.makedirs(self.dir, exist_ok=True)
 
     def _path(self, review_id: str) -> str:
+        # Ids are the 12 hex characters add() makes. Anything else is refused before it
+        # reaches the filesystem: the id arrives from a URL (POST /myson/seal/{id}/...), and
+        # "..%5C" decodes to a path that would leave the queue folder.
+        if not isinstance(review_id, str) or not _REVIEW_ID.fullmatch(review_id):
+            raise KeyError(f"no such review: {review_id!r}")
         return os.path.join(self.dir, f"review_{review_id}.json")
 
     def add(self, kind: str, goal: str, payload: dict, diff: str | None = None) -> dict:
@@ -160,7 +195,10 @@ class ReviewQueue:
         return item
 
     def get(self, review_id: str) -> dict | None:
-        p = self._path(review_id)
+        try:
+            p = self._path(review_id)
+        except KeyError:
+            return None
         if not os.path.exists(p):
             return None
         with open(p, encoding="utf-8") as f:
@@ -328,7 +366,13 @@ class SEALEngine:
         self.llm = llm
 
         if grader is None:
-            grader = self._default_grader()
+            # This machine holds one model. Unless MYSON_GRADER_MODEL names another one, the
+            # grader is the same loaded model in a grading role: building a second client
+            # here loaded a second 14 GB copy on the first grade.
+            if not os.environ.get("MYSON_GRADER_MODEL") and _single_model_backend():
+                grader = llm
+            else:
+                grader = self._default_grader()
         self.grader = grader
 
         self.store = VersionStore(memory_path, snapshot_dir)
@@ -344,7 +388,7 @@ class SEALEngine:
     # -- construction helpers ----------------------------------------------------------
 
     @staticmethod
-    def _default_grader():
+    def _default_grader():  # only when MYSON_GRADER_MODEL is set or the backend is Ollama
         # Build the grader on the SAME backend the rest of myson uses (local weights by
         # default), not a hardcoded Ollama client — otherwise on the local backend the
         # "independent grader" points at a non-running Ollama with a HF repo id as the tag
@@ -696,10 +740,19 @@ will be applied automatically - it will not. Respond as JSON only:
         data = self.store.load()
         if not data:
             return {"ok": False, "reason": "empty store"}
+        # Edits a human approved never go through the model: they are kept out of the
+        # round trip and put back unchanged, so consolidation can neither drop them nor
+        # mint new "approved" entries.
+        gated = [e for e in data if isinstance(e, dict)
+                 and (e.get("review_id") or "gated_payload" in e
+                      or str(e.get("topic", "")).startswith("gated:"))]
+        knowledge = [e for e in data if isinstance(e, dict) and e not in gated]
+        if not knowledge:
+            return {"ok": False, "reason": "no learned rules to consolidate; store unchanged"}
 
-        old_rule_count = sum(len(e.get("rules", [])) for e in data)
+        old_rule_count = sum(len(e.get("rules", [])) for e in knowledge)
         flat = ""
-        for e in data:
+        for e in knowledge:
             flat += f"Topic: {e.get('topic','')}\nRules:\n" + "\n".join(e.get("rules", [])) + "\n\n"
 
         resp = self._ask(
@@ -713,18 +766,31 @@ refine wording, group by topic. Do NOT invent new rules. Output JSON only:
             system="You are a Knowledge Architect. Output JSON only.",
             temperature=0.0,
         )
-        new_data = _extract_json(resp)
-        if not isinstance(new_data, list) or not new_data:
+        raw = _extract_json(resp)
+        if not isinstance(raw, list) or not raw:
+            return {"ok": False, "reason": "consolidation produced no valid data; store unchanged"}
+        # Keep only topic and rules from the model's output, and screen the rules like any
+        # other self-edit.
+        new_data = []
+        for e in raw:
+            if not isinstance(e, dict):
+                continue
+            rules = [r.strip() for r in e.get("rules", []) if isinstance(r, str) and r.strip()]
+            hits = {h["rule"] for h in self._static_safety_screen(rules)["hits"]}
+            rules = [r for r in rules if r not in hits]
+            if rules:
+                new_data.append({"topic": str(e.get("topic") or "")[:200], "rules": rules})
+        if not new_data:
             return {"ok": False, "reason": "consolidation produced no valid data; store unchanged"}
 
-        new_rule_count = sum(len(e.get("rules", [])) for e in new_data if isinstance(e, dict))
+        new_rule_count = sum(len(e["rules"]) for e in new_data)
         # Forgetting guard: a legitimate merge shrinks the store modestly; a collapse is a red flag.
         if new_rule_count < old_rule_count * CONSOLIDATION_COLLAPSE_RATIO:
             return {"ok": False, "reason": f"aborted: rule count would collapse "
                     f"{old_rule_count} -> {new_rule_count} (< {CONSOLIDATION_COLLAPSE_RATIO:.0%}); "
                     f"store unchanged"}
 
-        version = self.store.replace_all(new_data, reason="consolidate_knowledge")
+        version = self.store.replace_all(new_data + gated, reason="consolidate_knowledge")
         if self.semantic_store is not None and hasattr(self.semantic_store, "reset_rules"):
             try:
                 self.semantic_store.reset_rules()
@@ -748,6 +814,18 @@ refine wording, group by topic. Do NOT invent new rules. Output JSON only:
 # ======================================================================================
 # helpers
 # ======================================================================================
+
+def _single_model_backend() -> bool:
+    """True when the configured backend serves one in-process model (gguf, local)."""
+    try:
+        from myson.config import BACKEND
+    except Exception:
+        try:
+            from ..config import BACKEND
+        except Exception:
+            return False
+    return BACKEND in ("gguf", "local")
+
 
 def _extract_json(text: str):
     """Best-effort JSON extraction from an LLM response (strips code fences, finds the first

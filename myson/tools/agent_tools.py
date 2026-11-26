@@ -1,8 +1,10 @@
 """Tool registry + function-calling loop for the myson agent.
 
-``run_with_tools(messages, llm, tools)`` runs the standard agentic loop: show the
-model the tools, let it ask for a tool call, execute it locally, feed the result
-back, and repeat until the model answers in plain text (or a step budget is hit).
+``run_tools(messages, llm, tools)`` runs the standard agentic loop: show the model
+the tools, let it ask for a tool call, execute it locally, feed the result back, and
+repeat until the model answers in plain text (or a step or time budget is hit). It
+returns a :class:`ToolRun` (the answer plus the calls that really ran);
+``run_with_tools`` is the older form that returns the answer text only.
 
 It supports **two** tool-call protocols so it works with any local model:
 
@@ -212,7 +214,7 @@ def _parse_text_tool_call(content: str, tools: dict[str, Tool]):
         if not isinstance(obj, dict):
             continue
         name = obj.get("tool") or obj.get("name")
-        if name in tools:
+        if isinstance(name, str) and name in tools:
             args = obj.get("args")
             if args is None:
                 args = obj.get("arguments", obj.get("parameters", {}))
@@ -250,6 +252,8 @@ class ToolRun:
     calls: list = field(default_factory=list)      # [{"tool", "args", "result"}] in order
     steps: int = 0                                 # model turns taken
     halt_reason: str = "answer"                    # answer | max_steps | time
+    cut_off: bool = False                          # the final answer hit the length limit
+    failed: bool = False                           # no answer came back at all
 
 
 def run_tools(messages: list[dict], llm, tools=None, system: str = _SYSTEM,
@@ -286,8 +290,15 @@ def run_tools(messages: list[dict], llm, tools=None, system: str = _SYSTEM,
         try:
             raw = llm.chat(convo, system=full_system, tools=specs, temperature=temperature, **extra)
         except TypeError:
-            # a client whose chat() doesn't accept a tools= kwarg
-            raw = llm.chat(convo, system=full_system, temperature=temperature)
+            raw = None
+            if extra:                    # drop the optional extras before the tools
+                try:
+                    raw = llm.chat(convo, system=full_system, tools=specs,
+                                   temperature=temperature)
+                except TypeError:
+                    raw = None
+            if raw is None:              # a client whose chat() doesn't accept a tools= kwarg
+                raw = llm.chat(convo, system=full_system, temperature=temperature)
         run.steps += 1
         msg = _as_message(raw)
         calls = _extract_calls(msg, tools)
@@ -301,6 +312,7 @@ def run_tools(messages: list[dict], llm, tools=None, system: str = _SYSTEM,
                               "Send a shorter one.]"})
                 continue
             run.answer = (msg.get("content") or "").strip()
+            run.cut_off = bool(msg.get("cut_off"))
             return run
 
         # Record the assistant's tool request, then run each call.
@@ -308,9 +320,10 @@ def run_tools(messages: list[dict], llm, tools=None, system: str = _SYSTEM,
                       "content": msg.get("content", ""),
                       **({"tool_calls": msg["tool_calls"]} if msg.get("tool_calls") else {})})
         for name, args, call_id in calls:
-            if name not in tools:
+            if not isinstance(name, str) or name not in tools:
                 result = (f"error: unknown tool {name!r}. "
                           f"Available: {', '.join(tools)}")
+                name = name if isinstance(name, str) else repr(name)
             else:
                 result = tools[name].call(args)
             run.calls.append({"tool": name, "args": args, "result": result})
@@ -330,8 +343,12 @@ def run_tools(messages: list[dict], llm, tools=None, system: str = _SYSTEM,
         run.steps += 1
     except Exception:
         final = None
-    run.answer = ((_as_message(final).get("content") or "").strip() if final is not None else "") \
-        or f"[tool loop ended without a final answer: {why}]"
+    last = _as_message(final) if final is not None else {}
+    run.answer = (last.get("content") or "").strip()
+    run.cut_off = bool(last.get("cut_off"))
+    if not run.answer:
+        run.failed = True
+        run.answer = f"[tool loop ended without a final answer: {why}]"
     return run
 
 

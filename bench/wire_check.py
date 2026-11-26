@@ -23,6 +23,7 @@ Memory and sandbox files go to a temporary folder, so your real memory is untouc
 """
 from __future__ import annotations
 
+import functools
 import hashlib
 import json
 import os
@@ -70,12 +71,16 @@ class Meter:
             last = (messages[-1].get("content") or "") if messages else ""
             return next((name for tag, name in KINDS.items() if tag in last), "chat")
 
+        # functools.wraps keeps the real signature visible, so backend.extras() still sees
+        # which per-call options (max_tokens, think) the client takes.
+        @functools.wraps(chat)
         def counted_chat(messages, *a, **kw):
             t = time.time()
             out = chat(messages, *a, **kw)
             self._add(kind_of(messages), time.time() - t, len((out or {}).get("content") or ""))
             return out
 
+        @functools.wraps(stream)
         def counted_stream(messages, *a, **kw):
             t, n = time.time(), 0
             for piece in stream(messages, *a, **kw):
@@ -236,7 +241,7 @@ def check_stream(brain, meter):
     import myson.server as server
     from fastapi.testclient import TestClient
     server._brain = brain
-    client = TestClient(server.app)
+    client = TestClient(server.app, base_url="http://127.0.0.1:8080")   # a local Host
     health = client.get("/health").json()
     t0, first, pieces = time.time(), None, []
     with client.stream("POST", "/v1/chat/completions", json={

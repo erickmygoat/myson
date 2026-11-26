@@ -160,7 +160,7 @@ class TestServer(unittest.TestCase):
         self.mem = Memory(directory=self.d, embed_fn=None)
         server._brain = Brain(llm=MockLLM(), memory=self.mem)
         from fastapi.testclient import TestClient
-        self.client = TestClient(server.app)
+        self.client = TestClient(server.app, base_url="http://127.0.0.1:8080")
 
     def tearDown(self):
         self.mem.close()

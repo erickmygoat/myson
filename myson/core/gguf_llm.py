@@ -278,6 +278,7 @@ class GGUFLLM:
         # What the loaded model's template can do; filled in by _learn_dialect() on load.
         self._native_tools = False           # it declares tools and tool results itself
         self._think_handler = None           # the runtime's chat handler, when it can think
+        self.last_stream_cut_off = False     # whether the last streamed reply hit the limit
         self.think_tokens = GGUF_THINK_TOKENS
         self._clean = make_neutralizer()     # defuses special-token spellings in content
         self._lock = threading.Lock()        # guards the one-time load
@@ -521,10 +522,15 @@ class GGUFLLM:
         self._ensure_loaded()
         think = bool(think and self._think_handler)
 
+        self.last_stream_cut_off = False
+
         def pieces():
             for chunk in self._complete(messages, system, temperature, stream=True,
                                         max_tokens=max_tokens, think=think):
-                piece = chunk["choices"][0]["delta"].get("content") or ""
+                choice = chunk["choices"][0]
+                if choice.get("finish_reason") == "length":
+                    self.last_stream_cut_off = True
+                piece = choice["delta"].get("content") or ""
                 if piece:
                     yield piece
 

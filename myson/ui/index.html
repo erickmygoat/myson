@@ -46,6 +46,7 @@
   .memitem .who{font-family:var(--mono);font-size:11px;color:var(--dim)}
   .review .id{font-family:var(--mono);font-size:11px;color:var(--dim)}
   .review .acts{display:flex;gap:6px;margin-top:6px}
+  .review pre.change{font-family:var(--mono);font-size:12px;white-space:pre-wrap;word-break:break-word;margin:6px 0 0;padding:6px 8px;border-radius:5px;background:var(--panel);border:1px solid var(--edge);max-height:220px;overflow:auto}
   .empty{color:var(--dim);font-size:13px;font-style:italic}
   .row{display:flex;gap:6px;align-items:center}
   input[type=text]{flex:1;background:var(--panel2);color:var(--fg);border:1px solid var(--edge);border-radius:7px;padding:5px 9px;font:inherit}
@@ -200,24 +201,27 @@ async function refreshMemory(){
 async function refreshSeal(){
   try{
     const s = await (await fetch('/myson/seal')).json();
-    const pend = s.pending||[];
-    let h = pend.length ? pend.map(it=>`
+    // Pending items can be approved or rejected; approved ones can be applied. Each shows
+    // the exact text it would add ("text"), not just the proposer's description ("goal").
+    const card = (it, acts) => `
       <div class="review" data-id="${esc(it.id)}">
         <div class="id">${esc(it.id)} · ${esc(it.kind||'')} · ${esc(it.status||'')}</div>
         <div>${esc((it.goal||'').slice(0,120))}</div>
-        <div class="acts">
-          <button class="ghost" data-id="${esc(it.id)}" data-act="approve">approve</button>
-          <button class="ghost" data-id="${esc(it.id)}" data-act="reject">reject</button>
-          <button class="ghost" data-id="${esc(it.id)}" data-act="apply">apply</button>
-        </div>
-      </div>`).join('') : '<p class="empty">no pending self-edits. (SEAL proposes; you approve.)</p>';
+        <pre class="change">${esc(it.text||'')}</pre>
+        <div class="acts">${acts.map(a=>`<button class="ghost" data-id="${esc(it.id)}" data-act="${a}">${a}</button>`).join('')}</div>
+      </div>`;
+    const pend = s.pending||[], appr = s.approved||[];
+    let h = pend.map(it=>card(it, ['approve','reject'])).join('')
+          + appr.map(it=>card(it, ['apply','reject'])).join('');
+    if(!h) h = '<p class="empty">no pending self-edits. (SEAL proposes; you approve.)</p>';
     if((s.versions||[]).length) h += `<div class="pill" style="margin-top:6px">rule-store versions: ${s.versions.length}</div>`;
     $('#sealList').innerHTML = h;
   }catch(e){ $('#sealList').innerHTML = `<p class="empty">${esc(''+e)}</p>`; }
 }
 
 async function sealAct(id, action){
-  try{ await fetch(`/myson/seal/${encodeURIComponent(id)}/${encodeURIComponent(action)}`, {method:'POST'}); }catch(e){}
+  try{ await fetch(`/myson/seal/${encodeURIComponent(id)}/${encodeURIComponent(action)}`,
+                    {method:'POST', headers:{'X-Myson-Client':'workspace'}}); }catch(e){}
   refreshSeal();
 }
 // event delegation — no inline handlers, no interpolated ids in markup

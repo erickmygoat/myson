@@ -15,3 +15,7 @@ bench/local/
 # secrets
 .env
 .env.*
+
+# sandbox working folders (the python tool writes here; tests make temporary ones)
+.myson_sandbox/
+.myson_jail_*/

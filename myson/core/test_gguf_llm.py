@@ -460,3 +460,31 @@ class TestLoad(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main(verbosity=2)
+
+
+
+class _CutStreamLlama(FakeLlama):
+    """Streams a reply whose last chunk says it hit the length limit."""
+
+    def create_chat_completion(self, messages, stream=False, **kw):
+        if stream:
+            self.calls.append({"messages": messages, "stream": stream, **kw})
+            return iter([{"choices": [{"delta": {"content": "cut "}}]},
+                         {"choices": [{"delta": {"content": "off"}, "finish_reason": "length"}]}])
+        return super().create_chat_completion(messages, stream=stream, **kw)
+
+
+class TestStreamCutOff(unittest.TestCase):
+    Q = [{"role": "user", "content": "hi"}]
+
+    def test_flag_set_when_the_stream_hits_the_length_limit(self):
+        llm = _loaded(_CutStreamLlama())
+        self.assertEqual("".join(llm.chat_stream(self.Q)), "cut off")
+        self.assertTrue(llm.last_stream_cut_off)
+
+    def test_flag_clear_for_a_stream_that_finished(self):
+        llm = _loaded(_CutStreamLlama())
+        list(llm.chat_stream(self.Q))
+        llm._llm = FakeLlama()
+        list(llm.chat_stream(self.Q))
+        self.assertFalse(llm.last_stream_cut_off)

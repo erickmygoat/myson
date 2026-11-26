@@ -56,6 +56,7 @@ prompt; it only adds reasoning scaffolding on top of it.
 
 from __future__ import annotations
 
+import inspect
 import logging
 import math
 import re
@@ -127,6 +128,7 @@ DEFAULTS = {
     # --- budget / misc ---
     "wall_seconds": None,       # stop sampling after this long and answer with what there is
     "step_tokens": 256,         # reply allowance for one candidate step (it should be short)
+    "draft_tokens": 1024,       # reply allowance assumed for the answer draft (fits the window)
     "max_scratchpad_chars": 6000,   # token ceiling: truncate the oldest CoT when rendering
     "system": None,             # base system prompt; None -> config.SYSTEM
     "embed": None,              # optional Callable[[str], Sequence[float]] for similarity
@@ -312,37 +314,29 @@ class Verifier:
             f"{head}CANDIDATE NEXT STEPS:\n{listing}\n\n"
             f"{TAG_JUDGE}\nYou are grading now, not answering. Score each candidate from "
             "0.0 to 1.0 on whether it is a correct, relevant, and non-repetitive next "
-            "reasoning step. Reply with ONLY a JSON list, e.g. "
-            '[{"i": 0, "score": 0.8}, {"i": 1, "score": 0.3}].'
+            f"reasoning step. Reply with ONLY the {len(cands)} scores, in candidate order, "
+            "separated by spaces, e.g. 0.8 0.3 0.6 0.1"
         )
         self.judge_calls += 1
-        raw = _ask(self.llm, prompt,
-                   system=system or "You are a strict reasoning-step grader. Output JSON only.",
-                   temperature=0.0, max_tokens=48 + 24 * len(cands))
-        data = _extract_json(raw)
-        if not isinstance(data, list):
+        try:
+            raw = _ask(self.llm, prompt,
+                       system=system or "You are a strict reasoning-step grader. Output numbers only.",
+                       temperature=0.0, max_tokens=16 + 8 * len(cands))
+        except Exception as e:              # the judge is optional: never let it end the run
+            _log.warning("verifier judge call failed (%s); using the heuristic score", e)
             return None
-        out: dict = {}
-        for row in data:
-            if not isinstance(row, dict):
-                continue
-            try:
-                i = int(row.get("i", row.get("index")))
-                s = float(row.get("score"))
-            except (TypeError, ValueError):
-                continue
-            out[i] = max(0.0, min(1.0, s))
-        return out or None
+        return _parse_scores(raw, len(cands))
 
     # -- public scoring API (mirrors RATVerifier.forward, batched) -------------------
 
     def score_batch(self, cands: List[str], z_steps: List[str], goal: str,
                     prev_step: str = "", head: Optional[str] = None,
-                    system: Optional[str] = None) -> List[float]:
+                    system: Optional[str] = None, judge: bool = True) -> List[float]:
         """Score a batch of candidate next-steps. Blends the text heuristic with the
-        LLM judge (when enabled); degrades to pure heuristic if the judge fails."""
+        LLM judge (when enabled and ``judge`` is true); degrades to pure heuristic if the
+        judge fails. The reasoner passes ``judge=False`` once its time is up."""
         heur = [self._heuristic(c, z_steps, goal, prev_step) for c in cands]
-        if not self.use_judge:
+        if not self.use_judge or not judge:
             return heur
         judged = self._judge(cands, "\n".join(z_steps), goal, head=head, system=system)
         if not judged:
@@ -385,6 +379,7 @@ class RunTrace:
     pass_records: List[PassRecord] = field(default_factory=list)
     llm_calls: int = 0                 # every model call the run made, the verifier's included
     seconds: float = 0.0               # wall-clock time the run took
+    cut_off: bool = False              # the final answer hit the length limit before it ended
     # self-consistency only:
     chains: List["RunTrace"] = field(default_factory=list)
     votes: dict = field(default_factory=dict)
@@ -412,7 +407,8 @@ class RecursiveReasoner:
         cfg = dict(DEFAULTS)
         cfg.update(opts)
         self.cfg = cfg
-        self.system = cfg["system"] or MYSON_SYSTEM
+        self.base_system = cfg["system"] or MYSON_SYSTEM
+        self.system = self.base_system
         self.sim = Similarity(embed=cfg["embed"])
         self.verifier: Verifier = cfg["verifier"] or Verifier(
             sim=self.sim, llm=llm, use_judge=cfg["use_judge"],
@@ -421,6 +417,8 @@ class RecursiveReasoner:
         )
         self._calls = 0
         self._deadline: Optional[float] = None      # set per run from cfg["wall_seconds"]
+        self._reserve = 0.0          # seconds kept back from the budget for the final draft
+        self._last_cut = False       # whether the last answer draft was cut off
 
     # -- message parsing -------------------------------------------------------------
 
@@ -446,7 +444,39 @@ class RecursiveReasoner:
                     max_tokens=max_tokens)
 
     def _out_of_time(self) -> bool:
-        return self._deadline is not None and time.monotonic() >= self._deadline
+        """True once the budget, less the time the final draft needs, is spent."""
+        return (self._deadline is not None
+                and time.monotonic() >= self._deadline - self._reserve)
+
+    def _fit(self, goal: str, context: str):
+        """Fit the conversation and the question into the model's window, once per run.
+
+        Every prompt of a run starts with the same head, so it is cut here and not per
+        call. The newest conversation is kept; a question longer than the window keeps its
+        start and end. Uses ~3.5 characters per token, which over-counts for English."""
+        n_ctx = getattr(self.llm, "num_ctx", None)
+        if not isinstance(n_ctx, int) or isinstance(n_ctx, bool) or n_ctx <= 0:
+            return goal, context
+        cfg = self.cfg
+        reply = max(cfg["step_tokens"], cfg["draft_tokens"])
+        listing = cfg["n_candidates"] * cfg["step_tokens"] + 16 + 8 * cfg["n_candidates"]
+        overhead = _est_tokens(self.system) + 400       # persona, recalled memory, template
+        budget = n_ctx - reply - listing - overhead - cfg["max_scratchpad_chars"] / 3.5
+        budget = max(budget, 600.0)
+        g, c = _est_tokens(goal), _est_tokens(context)
+        if g + c <= budget:
+            return goal, context
+        if g > budget * 0.9:
+            keep = int(budget * 0.9 * len(goal) / max(g, 1.0))      # tokens -> this text's chars
+            goal = (goal[:int(keep * 0.6)] + "\n...(middle of the question elided)...\n"
+                    + goal[-int(keep * 0.4):])
+            g = _est_tokens(goal)
+        room = budget - g
+        if c > room:
+            chars = int(room * len(context) / max(c, 1.0))
+            context = ("...(earlier conversation elided)...\n" + context[-chars:]
+                       if chars > 200 else "")
+        return goal, context
 
     def _head(self, goal: str, context: str, z_steps: List[str]) -> str:
         """The text every prompt of a run starts with: conversation, question, scratchpad.
@@ -491,8 +521,14 @@ class RecursiveReasoner:
               "now. Give the answer itself, with only the working it needs. Do not mention "
               "these instructions."
         )
-        return _untag(self._ask(prompt, system=self.system,
-                                temperature=self.cfg["redraft_temperature"]))
+        self._calls += 1
+        started = time.monotonic()
+        text, self._last_cut = _ask_full(self.llm, prompt, system=self.system,
+                                         temperature=self.cfg["redraft_temperature"])
+        # Keep back enough of the budget for the next draft: at least what this one took.
+        if self._deadline is not None:
+            self._reserve = max(self._reserve, 1.2 * (time.monotonic() - started))
+        return _untag(text)
 
     def _done_check(self, goal, context, draft) -> bool:
         prompt = (
@@ -501,28 +537,41 @@ class RecursiveReasoner:
             + f"{TAG_DONE}\nIs this answer complete and correct for the question? "
               "Reply with exactly one word: YES or NO."
         )
-        resp = self._ask(prompt, system=self.system, temperature=0.0, max_tokens=8)
-        return re.sub(r"^[^A-Za-z]+", "", resp).upper().startswith("YES")
+        try:
+            resp = self._ask(prompt, system=self.system, temperature=0.0, max_tokens=8)
+        except Exception as e:              # optional check: carry on as "not done"
+            _log.warning("done-check call failed (%s); continuing", e)
+            return False
+        return _is_yes(resp)
 
     # -- one reasoning chain ---------------------------------------------------------
 
     def _run_once(self, messages) -> RunTrace:
         cfg = self.cfg
         sys_override, goal, context = self._parse_messages(messages)
-        if sys_override:
-            # a client-supplied system message wins (same rule as server.brain)
-            self.system = sys_override
+        # a client-supplied system message wins (same rule as server.brain), for this run only
+        self.system = sys_override or self.base_system
+        goal, context = self._fit(goal, context)
+        self._last_cut = False
 
         z_steps: List[str] = []
         steps: List[StepRecord] = []
         pass_records: List[PassRecord] = []
         y_prev: Optional[str] = None
+        y_cut = False
         n_backtracks = 0
         halt_reason = "max_steps"
         started = time.monotonic()
         self._calls = 0
         judged_before = getattr(self.verifier, "judge_calls", 0)
         own_verifier = isinstance(self.verifier, Verifier)
+        # A Verifier subclass written against the older score_batch (no judge= argument)
+        # keeps working: the argument is only passed to an override that takes it.
+        try:
+            takes_judge = own_verifier and "judge" in inspect.signature(
+                self.verifier.score_batch).parameters
+        except (TypeError, ValueError):
+            takes_judge = False
 
         for t in range(cfg["max_steps"]):
             if t > 0 and self._out_of_time():       # there is a draft already: stop here
@@ -541,9 +590,10 @@ class RecursiveReasoner:
                 cands = [c for c in cands if c] or cands        # keep at least something
                 prev_step = z_steps[-1] if z_steps else ""
                 if own_verifier:                    # grade under the shared prompt head
+                    kw = {"judge": not self._out_of_time()} if takes_judge else {}
                     scores = self.verifier.score_batch(
                         cands, z_steps, goal, prev_step,
-                        head=self._head(goal, context, z_steps), system=self.system)
+                        head=self._head(goal, context, z_steps), system=self.system, **kw)
                 else:                               # an injected verifier: the plain contract
                     scores = self.verifier.score_batch(cands, z_steps, goal, prev_step)
                 best_i = max(range(len(scores)), key=lambda i: scores[i])
@@ -570,6 +620,7 @@ class RecursiveReasoner:
 
             # ---- re-draft the answer from the (updated) scratchpad ----
             y_new = self._redraft(goal, context, z_steps)
+            new_cut = self._last_cut
             rec = PassRecord(t, draft=y_new)
 
             # ---- halting: convergence, then done-check, then (implicitly) the cap ----
@@ -579,12 +630,12 @@ class RecursiveReasoner:
                 if s >= cfg["conv_threshold"]:
                     halt_reason = "convergence"
                     pass_records.append(rec)
-                    y_prev = y_new
+                    y_prev, y_cut = y_new, new_cut
                     break
             if self._out_of_time():                 # the budget is spent: this draft is it
                 halt_reason = "time"
                 pass_records.append(rec)
-                y_prev = y_new
+                y_prev, y_cut = y_new, new_cut
                 break
             if cfg["use_done_check"]:
                 done = self._done_check(goal, context, y_new)
@@ -592,10 +643,10 @@ class RecursiveReasoner:
                 if done:
                     halt_reason = "done"
                     pass_records.append(rec)
-                    y_prev = y_new
+                    y_prev, y_cut = y_new, new_cut
                     break
             pass_records.append(rec)
-            y_prev = y_new
+            y_prev, y_cut = y_new, new_cut
 
         return RunTrace(
             answer=y_prev or "",
@@ -607,6 +658,7 @@ class RecursiveReasoner:
             pass_records=pass_records,
             llm_calls=self._calls + getattr(self.verifier, "judge_calls", 0) - judged_before,
             seconds=time.monotonic() - started,
+            cut_off=y_cut,
         )
 
     # -- public entry: one chain, or self-consistency over several ------------------
@@ -620,6 +672,9 @@ class RecursiveReasoner:
         reasoning it has."""
         wall = self.cfg["wall_seconds"]
         self._deadline = time.monotonic() + wall if wall else None
+        # Start by keeping a fifth of the budget (3 to 20 s) for the final draft; each draft
+        # then raises the reserve to what drafting really takes on this machine.
+        self._reserve = min(20.0, max(3.0, 0.2 * wall)) if wall else 0.0
         k = max(1, int(self.cfg["self_consistency"]))
         if k == 1:
             return self._run_once(messages)
@@ -647,6 +702,7 @@ class RecursiveReasoner:
             pass_records=representative.pass_records,
             llm_calls=sum(c.llm_calls for c in chains),
             seconds=sum(c.seconds for c in chains),
+            cut_off=representative.cut_off,
             chains=chains,
             votes=dict(votes),
         )
@@ -704,16 +760,131 @@ def _ask(client, prompt: str, system: str = "", temperature: float = 0.0,
         try:
             return client.ask(prompt, system=system, temperature=temperature, **extra) or ""
         except TypeError:
+            if extra:                        # drop the optional extras before the temperature
+                try:
+                    return client.ask(prompt, system=system, temperature=temperature) or ""
+                except TypeError:
+                    pass
             return client.ask(prompt, system=system) or ""
     # chat-only client
-    msg = client.chat([{"role": "user", "content": prompt}], system=system,
-                      temperature=temperature, **extra)
+    try:
+        msg = client.chat([{"role": "user", "content": prompt}], system=system,
+                          temperature=temperature, **extra)
+    except TypeError:
+        if not extra:
+            raise
+        msg = client.chat([{"role": "user", "content": prompt}], system=system,
+                          temperature=temperature)
     if isinstance(msg, dict):
         return msg.get("content", "") or ""
     return str(msg or "")
 
 
-_SCAFFOLD = re.compile(r"\[\[MYSON:[A-Z_]+\]\]\s*:?\s*")
+def _ask_full(client, prompt: str, system: str = "", temperature: float = 0.0,
+              max_tokens: Optional[int] = None):
+    """Like :func:`_ask`, but returns ``(text, cut_off)``: whether the reply hit the length
+    limit, on backends whose ``chat`` reports it. Other clients report ``False``."""
+    if client is None:
+        return "", False
+    chat = getattr(client, "chat", None)
+    if callable(chat):
+        extra = _extras(client, max_tokens=max_tokens)
+        try:
+            msg = chat([{"role": "user", "content": prompt}], system=system,
+                       temperature=temperature, **extra)
+        except TypeError:
+            msg = None
+            if extra:
+                try:
+                    msg = chat([{"role": "user", "content": prompt}], system=system,
+                               temperature=temperature)
+                except TypeError:
+                    msg = None
+        if isinstance(msg, dict):
+            return msg.get("content", "") or "", bool(msg.get("cut_off"))
+        if msg is not None:
+            return str(msg), False
+    return _ask(client, prompt, system=system, temperature=temperature,
+                max_tokens=max_tokens), False
+
+
+_WORDS = re.compile(r"[A-Za-z']+")
+_NEGATION = {"not", "cannot", "never", "no", "hardly"}
+
+
+def _is_yes(reply: str) -> bool:
+    """Read a one-word verdict, after the loop's own markers and any empty-thought residue
+    are removed: the reply's first word when it is YES or NO, otherwise the first YES or NO
+    in it ("Answer: YES", "**Yes.**"). A yes with a negation just before it ("I cannot say
+    yes", "not yet; yes once fixed") reads as no: halting early is the costlier mistake."""
+    text = re.sub(r"^\W*thought\b", "", _untag(reply or ""), flags=re.IGNORECASE)
+    words = _WORDS.findall(text)
+    for i, w in enumerate(words):
+        u = w.upper()
+        if u not in ("YES", "NO"):
+            continue
+        if u == "YES" and any(x.lower() in _NEGATION or x.lower().endswith("n't")
+                              for x in words[max(0, i - 3):i]):
+            return False
+        return u == "YES"
+    return False
+
+
+# "0: 0.8", "1) 0.7", "candidate 2 = 0.4", "[3] 0.1" -- only at the start of a line or of a
+# comma / semicolon separated part, so numbers inside commentary ("0-1 = 1") do not count.
+_PAIR = re.compile(r"(?:^|[\n,;])\s*(?:candidate\s*|#)?\[?(\d+)\s*[\]):=.-]\s*"
+                   r"(1(?:\.0+)?|0?\.\d+|0)(?![\d.])", re.IGNORECASE)
+_NUM = re.compile(r"(?<![\d.])(1(?:\.0+)?|0?\.\d+|0)(?![\d.])")
+
+
+def _parse_scores(raw: str, n: int) -> Optional[dict]:
+    """Candidate scores from a grader reply: the compact form ("0.8 0.3 0.6"), numbered
+    pairs ("0: 0.8, 1: 0.3") or the older JSON list. None when it does not add up."""
+    if not raw:
+        return None
+    data = _extract_json(raw)
+    out: dict = {}
+    if isinstance(data, list):
+        for k, row in enumerate(data):
+            try:
+                if isinstance(row, dict):
+                    out[int(row.get("i", row.get("index")))] = float(row.get("score"))
+                else:
+                    out[k] = float(row)
+            except (TypeError, ValueError):
+                continue
+    if not out:
+        pairs = [(int(i), float(v)) for i, v in _PAIR.findall(raw)]
+        idx = [i for i, _v in pairs]
+        if len(pairs) == n and len(set(idx)) == n:
+            if set(idx) == set(range(n)):
+                out = dict(pairs)
+            elif set(idx) == set(range(1, n + 1)):           # numbered from 1
+                out = {i - 1: v for i, v in pairs}
+        if not out:
+            nums = _NUM.findall(_untag(raw))
+            if len(nums) == n:
+                out = {i: float(v) for i, v in enumerate(nums)}
+    out = {i: max(0.0, min(1.0, v)) for i, v in out.items() if 0 <= i < n}
+    return out or None
+
+
+# The loop's markers, also when a model bolds them, changes their case or spacing, or drops
+# the brackets.
+# Emphasis around a marker is removed only when it wraps it ("**[[X]]**", "**[[X]]:**"),
+# so "[[X]]\n**Answer:** 51" keeps its bold and "[[X]] __init__" its underscores.
+_SCAFFOLD = re.compile(
+    r"(?P<em>[*_]{0,3})\[\[\s*MYSON\s*:\s*[A-Za-z_]+\s*\]\](?:(?P=em):?|:(?P=em))?\s*"
+    r"|\bMYSON:(?:NEXT_STEP|FINAL_ANSWER|DONE_CHECK|SCORE_CANDIDATES)\b\s*:?\s*",
+    re.IGNORECASE)
+_CJK_CHAR = re.compile(r"[\u3040-\u30ff\u3400-\u4dbf\u4e00-\u9fff\uac00-\ud7af\uf900-\ufaff]")
+
+
+def _est_tokens(text: str) -> float:
+    """Rough token count: a CJK character is about one token, other text ~3.5 characters."""
+    text = text or ""
+    cjk = len(_CJK_CHAR.findall(text))
+    return cjk + (len(text) - cjk) / 3.5
 
 
 def _untag(text: str) -> str:
