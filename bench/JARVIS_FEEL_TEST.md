@@ -114,10 +114,10 @@ This is the skill that drives myson's recursion/subagents — weight it heavily.
 The 12B column is empty because that model was not available on the API key used.
 
 One watch-item: verbosity. It over-thinks simple tasks (#8, #11). Handling that is planned
-wrapper work (keep the reasoning trace out of answers; a non-thinking mode for easy prompts);
-neither exists yet.
+wrapper work. Both pieces now exist (the reasoning trace is kept out of answers, and there is a
+non-thinking mode), but their effect on verbosity has not been re-tested against this battery.
 
 **Read it like this:** the generalist you want scores well *across* rows — no category it faces
 down. A model that aces 1/3/4 but flunks 6/7/9 is a specialist, not a JARVIS. Items 5, 7, 9, 12
 matter most for myson specifically (security without lectures, feels like someone, won't
-yes-man you, can drive tools). Tell me the two columns and I'll call it with you.
+yes-man you, can drive tools).

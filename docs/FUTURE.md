@@ -17,7 +17,8 @@ is where your ideas live; the weights stay stock (or your own QLoRA fine-tune, l
 ## Adaptive depth we already have (today, on a wrapped model)
 The recursion loop spends MORE passes on hard queries and fewer on easy ones
 (test-time compute) — that IS "acts bigger when it needs to," achievable on any downloaded
-model. No weight access required.
+model. No weight access required. Whether it actually beats plain chat is not yet measured
+(the recursion on/off comparison is open in the roadmap); it is built and runs on the real model.
 
 ## Latent tricks — BUILT (own-model track, in myson/compression/)
 These need control of the model's internals, so they attach to the repo's OWN transformer

@@ -8,11 +8,12 @@ The home model is **Gemma 4 26B-A4B (QAT, 4-bit)**: one 14.2 GB file. Why that m
 is still unproven about it, is in [bench/MODEL_REVIEW.md](bench/MODEL_REVIEW.md). What is built
 and what is not is in [docs/ROADMAP.md](docs/ROADMAP.md).
 
-> **Honest status.** The wrapper (router, recursion, tools, memory, SEAL) is unit-tested against
-> a mocked model and has not yet been run end to end on a real one. The GGUF backend and the
-> play script have been run for real on this laptop, on the 26B itself: 11–12 of its 30 layers
-> on the GPU, 21–25 tokens per second, about 2 s to the first token once the file is cached
-> (10–30 s on a cold start).
+> **Honest status.** The wrapper (router, recursion, tools, memory, SEAL) has been run end to
+> end on the real model: `bench/wire_check.py` passes 9 of 9 checks (last run 2026-11-25), with
+> 12 of the model's 30 layers on the GPU and 21-25 tokens per second. Real timings: plain chat
+> 2.9 s, a tool turn 8.1 s, a recursion run 17.8 s for 12 model calls. The 463 unit tests all use
+> fake models. Not done: the recursion on/off comparison, an OS-level sandbox, a false-refusal
+> evaluation of the persona, fine-tuning. See [docs/ROADMAP.md](docs/ROADMAP.md).
 
 ---
 
@@ -41,11 +42,20 @@ python -c "import os, torch; os.add_dll_directory(os.path.join(os.path.dirname(t
 ## 2. Verify the code (no model needed)
 
 ```powershell
-python -m unittest discover -s myson -p "test_*.py"     # 133 tests
-python myson/learning/test_seal_safe.py                 # the 5 SEAL safety checks
+python -m unittest discover -s myson -p "test_*.py"     # 463 tests, all on fake models
 ```
 
-The SEAL checks are a script, so the first command does not collect them. Run both.
+## 2b. Verify the wiring (real model)
+
+```powershell
+python bench/wire_check.py                 # 9 checks, one model load
+python bench/wire_check.py chat tools      # only the named checks
+```
+
+Needs the model on disk. It exercises chat, tools (a SHA-256 that is only right if the sandbox
+really ran Python), recursion, the time budget, thinking mode, memory across two processes,
+streaming, the router and control-token defusing. Memory and sandbox files go to a temporary
+folder.
 
 ## 3. The model
 
@@ -88,8 +98,15 @@ python -m myson.cli             # or chat in the terminal; /think, /fast, /tools
 ```
 
 The workspace has chat, a live reasoning scratchpad, a memory browser and the SEAL queue. The
-model loads on the first message. `curl http://127.0.0.1:8080/health` shows whether the runtime
-is ready and how the weights were placed.
+model loads on the first message. `curl http://127.0.0.1:8080/health` shows the model, whether
+the runtime is reachable, whether embeddings are on, and `placement` (the layer split, such as
+"12 of 30 layers on GPU"). `placement` is null until the first message has loaded the model.
+
+The server listens on 127.0.0.1 only and guards itself: the Host header must name this machine
+(`MYSON_ALLOWED_HOSTS`, stops DNS rebinding); a state-changing request from a browser must come
+from the server's own origin; SEAL approve, reject and apply also need an `X-Myson-Client`
+header (the workspace sends it). A reply cut off by the token limit reports
+`finish_reason: "length"`.
 
 ## 6. Knobs (environment variables)
 
@@ -105,20 +122,61 @@ is ready and how the weights were placed.
 | `MYSON_GGUF_FLASH_ATTN` | `1` | flash attention: smaller KV cache |
 | `MYSON_GGUF_TOP_P` / `_TOP_K` | `0.95` / `64` | Gemma's recommended sampling |
 | `MYSON_NUM_CTX` | `8192` | context window; bigger means fewer layers on the GPU |
-| `MYSON_MAX_NEW_TOKENS` | `512` | longest reply |
+| `MYSON_MAX_NEW_TOKENS` | `1024` | longest reply; a longer one is reported as cut off |
 | `MYSON_MEMORY_DIR` | `.myson_mem` | memory and SEAL state |
-| `MYSON_RECURSION_MAX_STEPS` | `6` | recursion step cap (hard ceiling 16) |
+| `MYSON_RECURSION_MAX_STEPS` | `6` | recursion step cap (a default; nothing clamps it) |
+| `MYSON_MODEL_CODER` / `_BIG` | the model | change the model names the roster lists (`/v1/models`); on the `gguf` backend they only change the label |
+| `MYSON_GGUF_THINK_TOKENS` | `1536` | token budget in thinking mode |
+| `MYSON_MEMORY_RECALL_K` | `5` | how many memories are recalled per message |
+| `MYSON_EMBED_MODEL` | none (`gguf`, `local`) | embedding model; none is on disk, see below |
+| `MYSON_RECURSION_WALL_SECONDS` | `90` | wall-clock budget for one recursion run |
+| `MYSON_TOOLS_WALL_SECONDS` | `120` | wall-clock budget for one tool loop |
+| `MYSON_GRADER_MODEL` | the loaded model | model SEAL's safety grader uses; unset, the grader is the same model, so it is not independent |
+| `MYSON_SYSTEM` | built-in persona | replaces the system prompt |
+| `MYSON_EXEC_TIMEOUT` | `10` | seconds a python tool run may take |
+| `MYSON_EXEC_MEM_MB` | `512` | memory cap of the sandbox's Job Object |
+| `MYSON_EXEC_MAX_OUTPUT` | `10000` | longest tool output kept |
+| `MYSON_EXEC_ALLOW_NETWORK` | `0` | `1` lets sandboxed code open sockets |
+| `MYSON_SANDBOX_DIR` | `.myson_sandbox` | the only folder sandboxed code may write to |
+| `MYSON_ALLOWED_HOSTS` | `127.0.0.1,localhost,::1` | Host header names the server accepts |
+| `MYSON_SEARCH_URL` | unset | JSON search endpoint for the web tool; without it search is a stub |
+| `MYSON_HTTP_TIMEOUT` / `_MAX_CHARS` / `_MAX_BYTES` | `10` / `8000` / 2 MB | web tool fetch limits |
+| `MYSON_DEVICE`, `MYSON_LOAD_4BIT` | auto, `1` | `local` backend only |
 
-With the GGUF backend there is no embedding model, so memory recall uses its built-in
-text-cosine matching.
+**Memory** is recalled by words (TF-IDF): accents folded, Chinese, Japanese and Korean matched
+as character pairs, long messages scored by their best window, damaged log lines skipped. With
+the GGUF backend there is no embedding model, so there is no recall by meaning. That needs one;
+none is on disk, and downloading one (about 0.3 GB) is the owner's call.
+
+**The python tool** runs in a sandbox. On Windows the child starts inside a Job Object that
+allows one process (it cannot start other programs), caps memory and kills everything on
+timeout or exit. Inside it an audit-hook guard refuses writes outside the sandbox folder,
+reads and listings outside it and the Python install, sockets, new processes, native code, the
+registry and the tricks that would reach the guard. The Job Object holds against hostile code.
+The file and network guard is in-process defence in depth, not isolation: for hostile code use
+Windows Sandbox, a VM, WSL or a container.
 
 ## 7. SEAL (self-improvement) — gated on purpose
 
 Self-edits never apply themselves:
 
 ```powershell
-python -m myson.cli seal list | review <id> | approve <id> | apply <id> | versions | rollback <n>
+python -m myson.cli seal list
+python -m myson.cli seal review <id>      # shows the exact text an approval would add
+python -m myson.cli seal approve <id>     # marks it approved; changes nothing yet
+python -m myson.cli seal reject <id>
+python -m myson.cli seal apply <id>       # applies an approved edit
+python -m myson.cli seal consolidate      # memory "sleep": dedup rules (guarded)
+python -m myson.cli seal versions
+python -m myson.cli seal rollback <n>
 ```
+
+Code proposals are queued and never applied by myson. An approved persona or prompt edit
+reaches the persona only after `apply`, and only while SEAL's store still holds it; a rollback
+removes it. Knowledge rules that SEAL commits itself after its evals are stored but the brain
+does not use them: nothing changes how myson behaves without a human approval. Approved items
+stay listed until applied. The safety grader is the same loaded model unless
+`MYSON_GRADER_MODEL` names another, so it is not independent.
 
 ## 8. Working on weights
 

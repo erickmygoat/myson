@@ -39,7 +39,8 @@ Diamond 82.3%, MMLU-Pro 82.6%, Tau2 (agentic tool use) 68.2%, native function ca
 and video, no audio. Thinking toggle via `enable_thinking`. Recommended sampling: temperature
 1.0, top_p 0.95, top_k 64. Google describes it as running "almost as fast as a 4B model" on
 hardware that holds it. It is too big for 8 GB of VRAM, so on this laptop it has to be split
-between the GPU and RAM, and how fast that is has not been measured yet.
+between the GPU and RAM. Measured on 2026-11-13 with 12 of 30 layers on the GPU, it generates
+21-25 tokens per second.
 
 ## The sandbox point
 
@@ -64,7 +65,7 @@ world-knowledge gap; Gemma 4 is more even across code, math, reasoning and knowl
 pointed to Gemma, with 12B versus 26B-A4B to be settled by how each feels on the 4070.
 
 **Status 2026-11-13:** the owner chose the 26B-A4B (see MODEL_REVIEW.md). The speed
-measurement on the 4070 is still open.
+was measured on the 4070 the same day: 21-25 tokens per second. The 12B has not been run there.
 
 ### Sources
 - Gemma 4 releases — https://ai.google.dev/gemma/docs/releases

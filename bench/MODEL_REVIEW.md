@@ -42,8 +42,13 @@ The 12B-versus-26B comparison on this laptop has not been made.
 **Finding that cut across sizes (v3):** on the CTF crypto and reversing tasks all three Gemma
 sizes knew the method and still produced wrong answers, because they could not execute
 base64/XOR/byte arithmetic mentally. A bigger model did not fix it. Running the code the model
-writes is the fix, which makes putting the execution sandbox on myson's default path the top
-wrapper task.
+writes is the fix, which made the execution sandbox on myson's default path the top wrapper
+task. It is there now: the python tool is on the default tool path. On Windows its child runs
+inside a Job Object that allows one process, caps memory and kills everything on timeout, and an
+in-process guard refuses writes, reads, sockets, process starts and native code outside what the
+tool needs. The Job Object holds against hostile code; the file and network guard is defence in
+depth. Real isolation against hostile code (Windows Sandbox, a VM, WSL or a container) is still to
+do. On the real model a python tool turn ran in the sandbox and returned an exact SHA-256.
 
 ## Closed models, tested for reference only
 
@@ -83,6 +88,11 @@ expert-offload option (`n_cpu_moe`), so this is a plain split by whole layers.
 What is not established yet:
 
 - The 12B has not been run on this laptop, so the 12B-versus-26B comparison here is open.
-- The verbosity noted above is not handled anywhere yet. Stripping the reasoning trace and a
-  non-thinking mode for easy prompts are planned wrapper work.
-- The wrapper (router, recursion, tools, memory) has only ever run against mocks.
+- The verbosity noted above is only partly handled. Stripping the reasoning trace and a
+  non-thinking mode now exist (thinking mode took 7.2 s against 0.7 s plain on one prompt, and the
+  reasoning comes back separately from the answer), but their effect on verbosity has not been
+  measured.
+- The wrapper (router, recursion, tools, memory, SEAL) has now run end to end on the real model:
+  `bench/wire_check.py` passed 9 of 9 checks on 2026-11-16 and again on 2026-11-25. A plain chat
+  took 2.9 s, a tool turn 8.1 s, and a recursion run 17.8 s for 12 model calls. Whether recursion
+  beats plain answering is not measured (the on/off comparison is open).

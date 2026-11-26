@@ -1,5 +1,8 @@
 > **Historical design document (October 2026).** Written when the model was Qwen3.5-9B served
-> by Ollama. The model is now Gemma 4 26B-A4B through the GGUF backend; the design stands.
+> by Ollama. The model is now Gemma 4 26B-A4B through the GGUF backend. The build differs from
+> this design in these ways:
+> - The safety grader is the same loaded model unless another is named, so it is not independent.
+> - The workspace UI is myson's own; Odysseus is not required.
 > Current plan and status: [ROADMAP.md](ROADMAP.md).
 
 # Recursive Reasoning Core — design, LLM-loop, verifier gate, halting, honest limits

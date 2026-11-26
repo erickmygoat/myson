@@ -1,3 +1,9 @@
+> **Design document (October 2026).** The build differs in these ways:
+> - Recall is word-based (TF-IDF); there is no embedding model on the GGUF backend. Consolidation is run by hand.
+> - SEAL's store and the memory database are separate. An approved persona or prompt edit reaches the persona (only while SEAL's store still holds it). Knowledge rules SEAL commits on its own after its evals are stored but not used by the brain. Code proposals are queued and never applied by myson.
+> - The safety grader is the same loaded model unless another is named, so it is not independent.
+> Current plan and status: [ROADMAP.md](ROADMAP.md).
+
 # Safe SEAL + Memory — design for the `myson` brain
 
 ## 1. SEAL — the real mechanism (MIT CSAIL, 2025; arXiv:2506.10943)

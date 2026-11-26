@@ -10,7 +10,8 @@
 | `my_son/brain/rat_urm.py` | `reasoning/rat_urm.py` | VERIFIED runs; use RATVerifier as quality gate |
 | `my_son/brain/training/` + `model.py` | `training/` | VERIFIED: MySonModel forwards, TRM recursion on |
 | `my_son/chess/reasoner/` | separate repo | already standalone |
-| `docs/*_TRAINING_DATA.md` | `data/curricula/` | benign dataset guides |
+| `learning/` (SEAL) | `learning/seal_safe.py` | ported, rewritten: human review gate, evals, rollback |
+| `docs/*_TRAINING_DATA.md` | `data/curricula/` | NOT ported (benign dataset guides; no `data/curricula/` exists) |
 
 ## LEAVE BEHIND (never port)
 - `my_son/agent/tools.py` (botnet/DDoS/slowloris), `my_son/sync/swarm.py`
@@ -24,4 +25,4 @@
 ## UNVERIFIED (port only after it earns its place by running)
 - `brain/urm_agi.py` (runs, but mixes real cores with "consciousness"/math theatre),
   `jepa_embeddings.py`, `active_inference.py`, `test_time_compute.py`,
-  `learning/` (SEAL), `self_improvement/` — LLM-orchestration, inert without a backend.
+  `self_improvement/` — LLM-orchestration, inert without a backend.

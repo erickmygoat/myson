@@ -15,10 +15,14 @@ recursive-reasoning brain with tools, memory, and gated self-improvement. The mo
 
 ## Status
 
-The brain is unit-tested against a mocked model (133 tests on Windows + Python 3.13). The GGUF
-backend runs the 26B for real on an RTX 4070 laptop at 21–25 tokens per second. The full wrapper
-has not yet been run end to end on it. [docs/ROADMAP.md](docs/ROADMAP.md) says exactly what
-is built, what is not, and in what order the rest happens.
+463 unit tests against a mocked model, plus `bench/wire_check.py`, which runs the whole wrapper
+on the real 26B on an RTX 4070 laptop (12 of 30 layers on the GPU, 21-25 tokens per second) and
+passes 9 of 9 checks (2026-11-25). Measured there: plain chat 2.9 s; a tool turn with the
+sandboxed python tool 8.1 s; recursion 17.8 s for 12 model calls; thinking mode 7.2 s against
+0.7 s plain, with the reasoning kept out of the answer; first streamed event after 0.93 s; a fact
+saved in one process recalled in a new one. These are single runs. What is **not** measured is
+whether recursion beats plain chat on held-out questions. [docs/ROADMAP.md](docs/ROADMAP.md)
+says exactly what is built, what is not, and in what order the rest happens.
 
 ## Quickstart
 
@@ -45,10 +49,27 @@ python -m myson.server          # the full assistant on http://127.0.0.1:8080
 documents (written when the model was served by Ollama; the design is unchanged, the backend is
 not). `bench/` holds the model-selection evidence and harnesses.
 
-## Boundaries (enforced in code)
+## Security model
 
-No safety-floor removal / abliteration, no unconditional-obedience core, no ungated
-self-rewrite. `seal_safe.py`'s probe mechanically fails de-abliteration drift. Candid,
-calibrated against false refusals, loyal with judgment.
+- **Local only.** The server binds 127.0.0.1. The Host header must name this machine
+  (`MYSON_ALLOWED_HOSTS`), which stops DNS rebinding. A state-changing request from a browser
+  must come from the server's own origin, and SEAL approve / reject / apply also need an
+  `X-Myson-Client` header.
+- **Sandbox, two layers.** The python tool runs code in a child process. On Windows that child
+  sits in a Job Object: one process only, a memory cap (512 MB by default), killed on timeout.
+  Inside it, a guard refuses writes outside the sandbox folder, reads outside it and the Python
+  install, sockets (unless `MYSON_EXEC_ALLOW_NETWORK=1`), new processes, native code and the
+  registry. The Job Object holds against hostile code. The file and network guard runs inside
+  the same process, so treat it as defence in depth, not a wall. Real isolation against hostile
+  code needs Windows Sandbox, a VM, WSL or a container; that is not done yet.
+- **Human gate.** Code proposals from SEAL are queued and never applied by myson. A persona or
+  prompt edit reaches the persona only after a human approves it, and it can be rolled back.
+  Knowledge rules SEAL commits on its own are stored but not used by the brain, so nothing
+  changes how myson behaves without a human approval. The safety grader is the loaded model, so
+  it is not independent.
+- **Boundaries in code.** No safety-floor removal / abliteration, no unconditional-obedience
+  core, no ungated self-rewrite. `seal_safe.py`'s probe mechanically fails de-abliteration
+  drift. Candid, calibrated against false refusals (that evaluation has not run yet), loyal
+  with judgment.
 
 Inspired by PewDiePie's Ajax/Odysseus and the open TRM/HRM/SEAL/DeepSeek-MLA/BitNet research.
